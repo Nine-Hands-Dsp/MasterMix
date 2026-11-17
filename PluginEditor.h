@@ -45,6 +45,8 @@ namespace MmUi
         String valueText() const;
         nhrack::PillOverlay::Pill pill() const;
         float pillFont() const;
+        float pillAlpha() const;
+        void touchPill();
         RangedAudioParameter* param = nullptr;
         String label;
         Colour colour;
@@ -59,6 +61,8 @@ namespace MmUi
         float norm = 0.0f, dragStart = 0.0f, shownAngle = 0.0f, prevAngle = 0.0f, blur = 0.0f, blurDir = 1.0f;
         Image face;               // face d'alu anodisé précalculée (timer)
         int facePx = 0;
+        double lastActive = -100.0;   // dernière action (clic, molette, valeur qui bouge)
+        float lastNorm = -1.0f;
         bool dragging = false;
         float angleOf (float v) const;
     };

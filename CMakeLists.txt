@@ -6,7 +6,7 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(MasterMix VERSION 1.0.1)
+project(MasterMix VERSION 1.0.2)
 
 include(FetchContent)
 FetchContent_Declare(JUCE
