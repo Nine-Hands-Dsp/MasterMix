@@ -47,6 +47,71 @@ namespace mm
         // contrôle du master
         float limGrAvg = 0, limGrMax = 0, compGrAvg = 0;
         float lowLossDb = 0;                             // perte de grave relative entrée -> sortie
+        float transientLoss = 0;                         // attaques perdues entrée -> sortie (dB)
+
+        //---------------------------------------------------------------- simulation du limiteur
+        // Enveloppe du morceau entier par blocs de 2,5 ms : crête (dB) et puissance pondérée K (BS.1770).
+        // simulate() rejoue un limiteur à anticipation (attaque avant la crête, retour exponentiel) sur ces blocs
+        // et mesure la sonie intégrée obtenue (avec les portes de la BS.1770) et le travail du limiteur.
+        static constexpr double kBlkSec = 0.0025;
+        std::vector<float> blkPk, blkMs;
+        float tpOffset = 0;                              // écart true peak / crête échantillon du morceau
+        struct Sim { double lufs = -200, grAvg = 0, grP99 = 0, grMax = 0; };
+        Sim simulate (double gainDb, double ceilingDb, double clipDb = 0.0, double releaseMs = 120.0) const
+        {
+            Sim out;
+            const int N = (int) blkPk.size();
+            if (N < 200 || (int) blkMs.size() != N) return out;
+            const double aRel = 1.0 - std::exp (-kBlkSec * 1000.0 / releaseMs), aAtk = 1.0 - std::exp (-kBlkSec * 1000.0 / 1.5);
+            std::vector<float> env ((size_t) N);
+            double e = 0;
+            for (int i = 0; i < N; ++i)
+            {
+                const double req = std::min (0.0, ceilingDb + clipDb - (blkPk[(size_t) i] + tpOffset + gainDb));
+                e = req < e ? req : e + (0.0 - e) * aRel;
+                env[(size_t) i] = (float) e;
+            }
+            e = 0;
+            for (int i = N - 1; i >= 0; --i)        // anticipation : le gain descend juste avant la crête
+            {
+                const double v = env[(size_t) i];
+                e = v < e ? v : e + (0.0 - e) * aAtk;
+                env[(size_t) i] = (float) std::min (v, e);
+            }
+            std::vector<double> pw ((size_t) N), S ((size_t) N + 1, 0.0);
+            double wsum = 0, grsum = 0;
+            for (int i = 0; i < N; ++i)
+            {
+                pw[(size_t) i] = blkMs[(size_t) i] * std::pow (10.0, (gainDb + env[(size_t) i]) / 10.0);
+                S[(size_t) i + 1] = S[(size_t) i] + pw[(size_t) i];
+                wsum += pw[(size_t) i]; grsum += pw[(size_t) i] * -env[(size_t) i];
+                out.grMax = std::max (out.grMax, (double) -env[(size_t) i]);
+            }
+            // sonie intégrée : fenêtres de 400 ms, pas de 100 ms, porte absolue -70 LUFS puis relative -10 LU
+            const int W = (int) std::lround (0.4 / kBlkSec), H = (int) std::lround (0.1 / kBlkSec);
+            std::vector<double> z;
+            for (int j = 0; j + W <= N; j += H) z.push_back ((S[(size_t) (j + W)] - S[(size_t) j]) / W);
+            auto lufsOf = [] (double v) { return -0.691 + 10.0 * std::log10 (v + 1e-30); };
+            double m1 = 0; int c1 = 0;
+            for (auto v : z) if (lufsOf (v) > -70.0) { m1 += v; ++c1; }
+            if (c1 == 0) return out;
+            const double gate = std::max (-70.0, lufsOf (m1 / c1) - 10.0);
+            double m2 = 0; int c2 = 0;
+            for (auto v : z) if (lufsOf (v) > gate) { m2 += v; ++c2; }
+            out.lufs = c2 ? lufsOf (m2 / c2) : -200.0;
+            out.grAvg = wsum > 0 ? grsum / wsum : 0.0;
+            // travail sur les passages forts seulement (au-dessus de la porte relative)
+            const double thr = std::pow (10.0, (gate + 0.691) / 10.0);
+            std::vector<float> g; g.reserve ((size_t) N);
+            for (int i = 0; i < N; ++i) if (pw[(size_t) i] > thr) g.push_back (-env[(size_t) i]);
+            if (! g.empty())
+            {
+                const size_t k = (size_t) ((g.size() - 1) * 0.99);
+                std::nth_element (g.begin(), g.begin() + (long) k, g.end());
+                out.grP99 = g[k];
+            }
+            return out;
+        }
     };
 
     class MixAnalyzer : private juce::Thread
@@ -111,6 +176,8 @@ namespace mm
         double cLR = 0, cLL = 0, cRR = 0, lLR = 0, lLL = 0, lRR = 0;
         double envF = 0, envS = 0, trAcc = 0; int64_t trN = 0; double trWinMax = 0; int trWinCnt = 0;
         std::vector<float> limGrHist; double limGrSum = 0, compGrSum = 0; int grN = 0, grTick = 0;
+        Biquad kS[2], kH[2];                       // pondération K pour les blocs de la simulation
+        std::vector<float> blkPk, blkMs; double blkPkNow = 0, blkMsNow = 0; int blkCnt = 0, blkLen = 120;
 
         void resetAccumulators()
         {
@@ -123,6 +190,9 @@ namespace mm
             cLR = cLL = cRR = lLR = lLL = lRR = 0;
             envF = envS = trAcc = 0; trN = 0; trWinMax = 0; trWinCnt = 0;
             limGrSum = compGrSum = 0; grN = 0; grTick = 0; grLim = 0; grComp = 0;
+            for (int c = 0; c < 2; ++c) { kS[c].kShelf (sr); kH[c].kHighPass (sr); kS[c].reset(); kH[c].reset(); }
+            blkPk.clear(); blkMs.clear(); blkPk.reserve (200000); blkMs.reserve (200000);
+            blkPkNow = blkMsNow = 0; blkCnt = 0; blkLen = std::max (1, (int) std::lround (sr * MixReport::kBlkSec));
         }
 
         void run() override
@@ -156,6 +226,15 @@ namespace mm
                     if (++trWinCnt >= trWin) { if (envS > 1e-4) { trAcc += gainToDb (std::max (1.0, trWinMax)); ++trN; } trWinMax = 0; trWinCnt = 0; }
                     frL[(size_t) frPos] = (float) l; frR[(size_t) frPos] = (float) r;
                     if (++frPos == kN) { analyseFrame(); std::copy (frL.begin() + kHop, frL.end(), frL.begin()); std::copy (frR.begin() + kHop, frR.end(), frR.begin()); frPos = kN - kHop; }
+                    {
+                        const double kl = kH[0].tick (kS[0].tick (l)), kr = kH[1].tick (kS[1].tick (r));
+                        blkMsNow += kl * kl + kr * kr; blkPkNow = std::max (blkPkNow, a);
+                        if (++blkCnt >= blkLen)
+                        {
+                            if (blkPk.size() < 400000) { blkPk.push_back ((float) gainToDb (blkPkNow + 1e-9)); blkMs.push_back ((float) (blkMsNow / blkCnt)); }
+                            blkPkNow = blkMsNow = 0; blkCnt = 0;
+                        }
+                    }
                     if (++grTick >= grStep) { grTick = 0; limGrSum += grLim.exchange (0.0f); compGrSum += grComp.exchange (0.0f); ++grN; }
                 }
                 secondsCaptured = (double) count / sr;
@@ -241,12 +320,14 @@ namespace mm
             float mx = -1e9f; for (auto v : r.ltas) mx = std::max (mx, v);
             for (auto& v : r.ltas) v -= mx;
             for (auto& v : r.sideLtas) v -= mx;
-            // tendance (régression linéaire dB / octave entre 100 Hz et 10 kHz)
+            // tendance (régression linéaire dB / octave sur le cœur du spectre, 200 Hz - 8 kHz). Le grave et l'aigu en
+            // étaient exclus : sinon une correction du grave inclinait elle-même la droite de référence et le grave
+            // paraissait toujours aussi en retrait après avoir été remonté (le jugement se mordait la queue).
             double sx = 0, sy = 0, sxx = 0, sxy = 0; int nn = 0;
             for (int b = 0; b < MixReport::kBands; ++b)
             {
                 const double f = MixReport::bandHz (b);
-                if (f < 100 || f > 10000) continue;
+                if (f < 200 || f > 8000) continue;
                 const double x = std::log2 (f / 1000.0), y = r.ltas[(size_t) b];
                 sx += x; sy += y; sxx += x * x; sxy += x * y; ++nn;
             }
@@ -306,6 +387,36 @@ namespace mm
                 for (int b = 0; b < MixReport::kBands; ++b) { ps2 += std::pow (10.0, r.sideLtas[(size_t) b] / 10.0); pt2 += std::pow (10.0, r.ltas[(size_t) b] / 10.0); }
                 r.sideDb = (float) (10.0 * std::log10 (ps2 / (pt2 + 1e-30) + 1e-12));
             }
+            // extrémités du spectre jugées par rapport à la pente locale du mix (et non à la droite globale,
+            // que le grave et l'aigu quittent naturellement) : l'infra-grave prolonge la pente 50 - 250 Hz,
+            // l'air prolonge la pente 2,5 - 9 kHz ; au-dessus de 16 kHz, rien n'est jugé (filtres des codecs, micros)
+            {
+                auto fitDev = [&] (double fitLo, double fitHi, double lo, double hi)
+                {
+                    double ax = 0, ay = 0, axx = 0, axy = 0; int m = 0;
+                    for (int b = 0; b < MixReport::kBands; ++b)
+                    {
+                        const double f = MixReport::bandHz (b);
+                        if (f < fitLo || f > fitHi || f > sr * 0.45) continue;
+                        const double x = std::log2 (f), y = r.ltas[(size_t) b];
+                        ax += x; ay += y; axx += x * x; axy += x * y; ++m;
+                    }
+                    if (m < 3) return 0.0f;
+                    const double sl = (m * axy - ax * ay) / std::max (1e-9, m * axx - ax * ax), ic = (ay - sl * ax) / m;
+                    double d = 0; int c = 0;
+                    for (int b = 0; b < MixReport::kBands; ++b)
+                    {
+                        const double f = MixReport::bandHz (b);
+                        if (f < lo || f >= hi || f > sr * 0.45) continue;
+                        d += r.ltas[(size_t) b] - (ic + sl * std::log2 (f)); ++c;
+                    }
+                    return c ? (float) (d / c) : 0.0f;
+                };
+                r.zoneDev[0] = fitDev (50.0, 250.0, 25.0, 45.0);
+                r.zoneDev[6] = fitDev (2500.0, 9000.0, 10000.0, 16000.0);
+            }
+            r.blkPk = blkPk; r.blkMs = blkMs;
+            r.tpOffset = (float) std::max (0.0, r.tp - r.peakSample);
             r.transient = trN ? (float) (trAcc / trN) : 0.0f;
             r.sibilance = pct (sibFrames, 0.97) - pct (sibFrames, 0.50);
             r.limGrAvg = grN ? (float) (limGrSum / grN) : 0.0f;
@@ -317,6 +428,7 @@ namespace mm
                 const double inBal = zoneAvg (inputReport, 30, 120) - zoneAvg (inputReport, 500, 4000);
                 const double outBal = zoneAvg (r, 30, 120) - zoneAvg (r, 500, 4000);
                 r.lowLossDb = (float) (inBal - outBal);
+                r.transientLoss = (float) (inputReport.transient - (trN ? trAcc / trN : 0.0));
             }
             report = r;
             if (! r.isOutput && r.valid) inputReport = r;

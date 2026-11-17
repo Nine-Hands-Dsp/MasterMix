@@ -106,6 +106,8 @@ public:
     bool pollAnalysis();                                     // thread de messages : true quand de nouvelles suggestions sont prêtes
     void applySuggestion (int index);
     void applyAll();
+    double predictChainDb() const;                          // sonie ajoutée / retirée par la chaîne actuelle avant le limiteur (dB)
+    static constexpr int kAnalogOs = 2;                     // étages VCA / Vari-Mu / transfo / bande : 2^2 = 4x
     int  analysisGeneration = 0;
     float targetLufs = -200.0f;                              // sonie visée par la dernière analyse du mix
 
@@ -190,6 +192,7 @@ private:
     juce::AudioBuffer<float> dry;
     int dryPos = 0;
     double powerSm = 1.0, matchSm = 1.0, deltaSm = 0.0;
+    double eIn = 0.0, eOut = 0.0;                          // énergies à long terme (niveau égal, référence)
     double corrLR = 0, corrLL = 1e-9, corrRR = 1e-9, msM = 1e-9, msS = 0;
     int histCount = 0;
     float histIn = -120, histOut = -120;

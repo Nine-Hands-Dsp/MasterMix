@@ -873,7 +873,7 @@ namespace
             g.setColour (col::screen); g.fillRoundedRectangle (r, 6 * k);
             g.setColour (col::panelBorder); g.drawRoundedRectangle (r.reduced (0.5f), 6 * k, 1.0f);
             // réponse en fréquence réelle de la bande (bosse de tête, haut du spectre) à la vitesse choisie
-            mm::Tape t; const double fs = 96000.0; t.prepare (fs); t.design ((int) ed.proc.pv ("tape_speed"));
+            mm::Tape t; const double fs = 96000.0; t.prepare (fs); t.design ((int) ed.proc.pv ("tape_speed"), ed.proc.pv ("tape_mix") * 0.01);
             auto xOf = [&] (double f) { return r.getX() + 12 * k + (float) (std::log10 (f / 20.0) / 3.0) * (r.getWidth() - 24 * k); };
             auto yOf = [&] (double d) { return r.getCentreY() - (float) d * 14 * k; };
             for (int d = -3; d <= 3; ++d) { g.setColour (d == 0 ? col::gridMajor : col::grid); g.fillRect (Rectangle<float> (r.getX() + 6 * k, yOf (d), r.getWidth() - 12 * k, 1.0f)); }

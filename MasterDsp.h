@@ -1,4 +1,5 @@
 #pragma once
+#include <complex>
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
@@ -89,6 +90,25 @@ namespace mm
         {
             const double a = std::pow (10.0, db / 40.0), K = std::tan (kPi * std::min (f, fs * 0.49) / fs);
             set (a + K, K - a, 0, 1 / a + K, K - 1 / a, 0);
+        }
+        // pondération K de l'UIT-R BS.1770 (deux étages), coefficients exacts à toute fréquence d'échantillonnage
+        void kShelf (double fs)
+        {
+            const double G = 3.999843853973347, f0 = 1681.974450955533, Q = 0.7071752369554196;
+            const double K = std::tan (kPi * f0 / fs), Vh = std::pow (10.0, G / 20.0), Vb = std::pow (Vh, 0.4996667741545416);
+            set (Vh + Vb * K / Q + K * K, 2.0 * (K * K - Vh), Vh - Vb * K / Q + K * K, 1.0 + K / Q + K * K, 2.0 * (K * K - 1.0), 1.0 - K / Q + K * K);
+        }
+        void kHighPass (double fs)
+        {
+            const double f0 = 38.13547087602444, Q = 0.5003270373238773, K = std::tan (kPi * f0 / fs), a0 = 1.0 + K / Q + K * K;
+            b0 = 1.0; b1 = -2.0; b2 = 1.0; a1 = 2.0 * (K * K - 1.0) / a0; a2 = (1.0 - K / Q + K * K) / a0;
+        }
+        // réponse en puissance |H|² à la fréquence f
+        double mag2 (double f, double fs) const
+        {
+            const double w = 2.0 * kPi * f / fs;
+            const std::complex<double> z1 = std::polar (1.0, -w), z2 = z1 * z1;
+            return std::norm ((b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2));
         }
     };
 
@@ -290,34 +310,38 @@ namespace mm
     //------------------------------------------------------------------ bande 1/2" façon ATR-102 (à appeler au double de la fréquence)
     struct Tape
     {
-        double fs = 96000, h[2] {}, aH = 0.5, drv = 1, drvT = 1, mixS = 0, aS = 0.001;
+        double fs = 96000, h[2] {}, aH = 0.5, drv = 1, drvT = 1, mixS = 0, aS = 0.001, mixDesigned = -1;
         Biquad bump[2], dip[2], hf[2], lp[2], pre[2], post[2];
         int curSpeed = -1;
         void prepare (double sr)
         {
-            fs = sr; curSpeed = -1; aS = coefMs (25.0, fs);
+            fs = sr; curSpeed = -1; mixDesigned = -1; aS = coefMs (25.0, fs);
             for (int c = 0; c < 2; ++c) { h[c] = 0; for (auto* b : { bump, dip, hf, lp, pre, post }) b[c].reset(); }
         }
-        void design (int speed /* 0 = 15 ips, 1 = 30 ips */)
+        // La réponse de la tête (bosse, creux, haut du spectre) est linéaire : elle s'applique au signal complet,
+        // dosée par le mélange, au lieu d'être mélangée en parallèle avec le signal direct (ce mélange de deux
+        // chemins de phases différentes creusait le grave autour de la bosse de tête).
+        void design (int speed /* 0 = 15 ips, 1 = 30 ips */, double amount)
         {
-            curSpeed = speed;
+            curSpeed = speed; mixDesigned = amount;
             for (int c = 0; c < 2; ++c)
             {
-                if (speed == 0) { bump[c].peak (48.0, 1.2, 1.3, fs); dip[c].peak (24.0, 1.4, -1.0, fs); hf[c].highShelf (15000.0, 0.7, -0.6, fs); lp[c].lowPass (std::min (24000.0, fs * 0.45), 0.6, fs); }
-                else            { bump[c].peak (95.0, 1.0, 0.8, fs); dip[c].peak (40.0, 1.2, -0.7, fs); hf[c].highShelf (12000.0, 0.7, 0.2, fs); lp[c].lowPass (std::min (30000.0, fs * 0.45), 0.6, fs); }
+                if (speed == 0) { bump[c].peak (48.0, 1.2, 1.3 * amount, fs); dip[c].peak (24.0, 1.4, -1.0 * amount, fs); hf[c].highShelf (15000.0, 0.7, -0.6 * amount, fs); lp[c].lowPass (std::min (24000.0, fs * 0.45), 0.6, fs); }
+                else            { bump[c].peak (95.0, 1.0, 0.8 * amount, fs); dip[c].peak (40.0, 1.2, -0.7 * amount, fs); hf[c].highShelf (12000.0, 0.7, 0.2 * amount, fs); lp[c].lowPass (std::min (30000.0, fs * 0.45), 0.6, fs); }
                 pre[c].highShelf1 (3200.0, speed == 0 ? 7.0 : 5.0, fs);    // accentuation d'enregistrement
-                post[c].highShelf1 (3200.0, speed == 0 ? -7.0 : -5.0, fs); // désaccentuation de lecture
+                post[c].highShelf1 (3200.0, speed == 0 ? -7.0 : -5.0, fs); // désaccentuation de lecture (inverse exact)
             }
         }
         // drive en dB (0..+12), mix 0..1
         void process (float* L, float* R, int n, int speed, double driveDb, double mix)
         {
-            if (speed != curSpeed) design (speed);
+            if (speed != curSpeed) design (speed, mixS);
             drvT = dbToGain (driveDb - 6.0);
             float* ch[2] = { L, R };
             for (int i = 0; i < n; ++i)
             {
                 drv += (drvT - drv) * aS; mixS += (mix - mixS) * aS;
+                if (std::abs (mixS - mixDesigned) > 0.005) design (speed, mixS);
                 for (int c = 0; c < 2; ++c)
                 {
                     const double x = ch[c][i];
@@ -326,9 +350,11 @@ namespace mm
                     const double u = v + 0.12 * h[c];
                     const double s = u / std::sqrt (1.0 + u * u);
                     h[c] = s - u * 0.9;
-                    v = post[c].tick (s / drv);
-                    v = lp[c].tick (hf[c].tick (dip[c].tick (bump[c].tick (v))));
-                    ch[c][i] = (float) (x + (v - x) * mixS);
+                    v = post[c].tick (s / drv);                         // pré / désaccentuation inverses : même phase que x
+                    double y = x + (v - x) * mixS;                       // saturation en parallèle, sans décalage de phase
+                    y = hf[c].tick (dip[c].tick (bump[c].tick (y)));     // réponse de la tête, dosée par le mélange
+                    y += (lp[c].tick (y) - y) * mixS;                    // bande passante de la bande (au-delà de 20 kHz)
+                    ch[c][i] = (float) y;
                 }
             }
         }

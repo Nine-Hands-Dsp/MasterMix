@@ -1,3 +1,4 @@
+#include <complex>
 // Vérifications du moteur + captures de l'interface de MasterMix (hors plugin) : tools/render
 #include "PluginEditor.h"
 #include <random>
@@ -86,18 +87,34 @@ int main (int argc, char** argv)
             for (int k = 0; k < 40; ++k)
             {
                 buf.clear();
-                if (k == 1) { buf.setSample (0, 0, 0.25f); buf.setSample (1, 0, 0.25f); }
+                if (k == 1) { buf.setSample (0, 0, 0.01f); buf.setSample (1, 0, 0.01f); }   // -40 dBFS : ni limiteur ni compresseur ne déforment l'impulsion
                 p.processBlock (buf, midi);
                 for (int i = 0; i < 512; ++i) y.push_back (buf.getSample (0, i));
             }
             int pk = 0; for (int i = 0; i < (int) y.size(); ++i) if (std::abs (y[(size_t) i]) > std::abs (y[(size_t) pk])) pk = i;
-            std::printf ("  %-34s latence %5d  retard mesuré %5d  %s\n", what, p.getLatencySamples(), pk - 512, pk - 512 == p.getLatencySamples() ? "OK" : "ÉCART");
+            // retard réel à 1 kHz (phase de la réponse impulsionnelle, sous-échantillon) : c'est ce qui compte pour le bypass,
+            // le delta et la comparaison. Le pic d'une impulsion filtrée tombe entre deux échantillons et trompait le test.
+            const int L0 = p.getLatencySamples();
+            auto delayAt = [&] (double f)
+            {
+                std::complex<double> X = 0;
+                for (int i = 0; i < (int) y.size(); ++i) X += (double) y[(size_t) i] * std::polar (1.0, -2.0 * MathConstants<double>::pi * f * (i - 512 - L0) / fs);
+                return L0 - std::arg (X) / (2.0 * MathConstants<double>::pi * f / fs);
+            };
+            const double d1 = delayAt (1000.0), d10 = delayAt (10000.0);
+            std::printf ("  %-34s latence %5d  retard à 1 kHz %8.2f  à 10 kHz %8.2f  %s\n", what, L0, d1, d10, std::abs (d1 - L0) < 0.5 ? "OK" : "ÉCART");
         };
         std::printf ("ALIGNEMENT\n");
         p.loadFactoryPreset (0); impulseDelay ("neutre (tout actif)");
         p.setParam ("power", 0); impulseDelay ("bypass global"); p.setParam ("power", 1);
         p.setParam ("con_on", 0); p.setParam ("comp_on", 0); p.setParam ("xfmr_type", 0); p.setParam ("lim_on", 0); p.setParam ("st_on", 0); p.setParam ("eq_on", 0);
         impulseDelay ("tous modules coupés");
+        p.setParam ("lim_on", 1);
+        for (int o = 0; o < 6; ++o) { p.setSubParam (p.lim, "os", (float) o); impulseDelay ((String ("limiteur seul, os ") + String (o)).toRawUTF8()); }
+        p.setSubParam (p.lim, "os", 3.0f); p.setParam ("lim_on", 0);
+        p.setParam ("con_on", 1); impulseDelay ("console seule"); p.setParam ("con_on", 0);
+        p.setParam ("comp_on", 1); impulseDelay ("compresseur seul"); p.setParam ("comp_on", 0);
+        p.setParam ("sat_on", 1); impulseDelay ("bande seule"); p.setParam ("sat_on", 0);
         p.setParam ("eq_on", 1); impulseDelay ("EQ seul (phase linéaire)");
         p.eq.phaseMode = qmix::zeroLatency; impulseDelay ("EQ seul (phase minimale)"); p.eq.phaseMode = qmix::linearPhase;
         p.setParam ("lim_on", 1); impulseDelay ("EQ + limiteur");
@@ -105,7 +122,7 @@ int main (int argc, char** argv)
         p.setParam ("con_on", 1); p.setParam ("comp_on", 1); impulseDelay ("tout");
     }
 
-    //------------------------------------------------------------------ 1 bis. qualité des étages MasterMix (sinus, 2x suréchantillonné = 96 kHz)
+    //------------------------------------------------------------------ 1 bis. qualité des étages MasterMix (sinus, 4x suréchantillonné = 192 kHz)
     {
         auto thd = [] (std::function<void (float*, float*, int)> proc, double f0, double ampDb, double fsx)
         {
@@ -126,7 +143,7 @@ int main (int argc, char** argv)
             std::printf ("THD+N %6.1f dB  H2 %6.1f  H3 %6.1f  gain %+5.2f dB", 10 * std::log10 (rest / sig + 1e-30), 10 * std::log10 (h2 / sig + 1e-30), 10 * std::log10 (h3 / sig + 1e-30),
                          10 * std::log10 (outRms / N / (0.5 * std::pow (mm::dbToGain (ampDb), 2))));
         };
-        const double fx = 96000.0;
+        const double fx = 192000.0;
         std::printf ("QUALITÉ DES ÉTAGES\n");
         for (int t = 1; t <= 3; ++t)
             for (double f : { 60.0, 1000.0 })
@@ -142,6 +159,34 @@ int main (int argc, char** argv)
                 std::printf ("  bande %s drive %+4.0f dB 1 kHz -12 dBFS : ", sp ? "30 ips" : "15 ips", d);
                 thd ([&] (float* l, float* r, int n) { tp.process (l, r, n, sp, d, 1.0); }, 1000.0, -12.0, fx); std::printf ("\n");
             }
+        // repliement de la bande : sinus 7 kHz -3 dBFS, drive +12 dB, traité suréchantillonné 2x puis 4x, mesuré à 48 kHz
+        for (int fac : { 1, 2 })
+        {
+            const double f0 = 7000.0, fsb = 48000.0; const int N = 1 << 16, warm = 24000;
+            dsp::Oversampling<float> os (2, (size_t) fac, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
+            os.initProcessing (512);
+            mm::Tape tp; tp.prepare (fsb * (1 << fac));
+            AudioBuffer<float> b (2, 512); std::vector<float> y;
+            for (int pos = 0; pos < N + warm; pos += 512)
+            {
+                for (int i = 0; i < 512; ++i) { const float v = (float) (mm::dbToGain (-3.0) * std::sin (2 * MathConstants<double>::pi * f0 * (pos + i) / fsb)); b.setSample (0, i, v); b.setSample (1, i, v); }
+                dsp::AudioBlock<float> blk (b);
+                auto up = os.processSamplesUp (blk);
+                tp.process (up.getChannelPointer (0), up.getChannelPointer (1), (int) up.getNumSamples(), 1, 12.0, 1.0);
+                os.processSamplesDown (blk);
+                for (int i = 0; i < 512; ++i) y.push_back (b.getSample (0, i));
+            }
+            dsp::FFT fft (16); std::vector<float> w ((size_t) N * 2);
+            for (int n = 0; n < N; ++n) w[(size_t) n] = y[(size_t) (warm + n)] * (float) (0.35875 - 0.48829 * std::cos (2 * MathConstants<double>::pi * n / N) + 0.14128 * std::cos (4 * MathConstants<double>::pi * n / N) - 0.01168 * std::cos (6 * MathConstants<double>::pi * n / N));
+            fft.performFrequencyOnlyForwardTransform (w.data());
+            const double bin = fsb / N; double sig = 0, al = 0;
+            for (int k = 2; k < (int) (20000 / bin); ++k)
+            {
+                const double pw = (double) w[(size_t) k] * w[(size_t) k], f = k * bin;
+                if (std::abs (f - f0) < 8 * bin) sig += pw; else if (std::abs (f - 3 * f0) < 8 * bin) {} else al += pw;
+            }
+            std::printf ("  bande 7 kHz -3 dBFS drive +12, suréchantillonnage %dx : repliement %6.1f dB\n", 1 << fac, 10 * std::log10 (al / sig + 1e-30));
+        }
         std::printf ("  Vari-Mu (seuil -20) GR selon le niveau :");
         for (double lv : { -30.0, -20.0, -15.0, -10.0, -5.0, 0.0 })
         {
@@ -173,6 +218,13 @@ int main (int argc, char** argv)
     std::printf ("ANALYSE DU MIX\n"); printSuggestions (p);
     p.applyAll();
     MessageManager::getInstance()->runDispatchLoopUntil (300);
+    std::printf ("BANDES D'EQ APRÈS APPLICATION (eq_on %.0f)\n", p.pv ("eq_on"));
+    for (int b = 0; b < qmix::kNumBands; ++b)
+    {
+        const auto v = p.eq.bandValues (b);
+        if (v.used) std::printf ("  bande %d type %d  %.0f Hz  %+.1f dB  Q %.2f  place %d  dyn %d  on %d\n", b, v.type, v.freq, v.gain, v.q, v.place, (int) v.dyn, (int) v.on);
+    }
+    { const auto& ir = p.analyzer.inputReport; std::printf ("  ltas entrée :"); for (int b = 0; b < mm::MixReport::kBands; b += 3) if (mm::MixReport::bandHz (b) < 400) std::printf (" %.0f:%.1f", mm::MixReport::bandHz (b), ir.ltas[(size_t) b]); std::printf ("\n"); }
     run (p, tm, 5.0);
     p.resetMeters = true;
     p.startAnalysis (true);
@@ -181,6 +233,7 @@ int main (int argc, char** argv)
     p.finishAnalysis();
     waitAnalysis (p);
     std::printf ("CONTRÔLE DU MASTER\n"); printSuggestions (p);
+    { const auto& orr = p.analyzer.report; std::printf ("  ltas sortie :"); for (int b = 0; b < mm::MixReport::kBands; b += 3) if (mm::MixReport::bandHz (b) < 400) std::printf (" %.0f:%.1f", mm::MixReport::bandHz (b), orr.ltas[(size_t) b]); std::printf ("\n"); }
     {
         uint32_t h[lmix::Loudness::kBins]; lmix::Loudness::snapshot (p.loudOut.hist, h);
         float mx = 0; for (auto v : outL) mx = jmax (mx, std::abs (v));

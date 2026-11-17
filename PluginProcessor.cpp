@@ -111,6 +111,7 @@ MasterMixProcessor::MasterMixProcessor()
 
     // réglages de départ des moteurs pour le mastering
     setSubParam (multi, "multi", 1.0f);
+    setSubParam (multi, "phase", 1.0f);      // filtres de séparation à phase linéaire : aucune rotation de phase aux coupures
     setSubParam (console, "autogain", 1.0f);
     eq.phaseMode = qmix::linearPhase;
     eq.lpQuality = 1;
@@ -282,13 +283,16 @@ void MasterMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     input.prepare (sr);
     tone.prepare (sr);
     imager.prepare (sr);
-    vca.prepare (sr * 2.0);
-    varimu.prepare (sr * 2.0);
-    xfmr.prepare (sr * 2.0);
-    tape.prepare (sr * 2.0);
+    // étages analogiques suréchantillonnés 4x : à 2x, la bande poussée (+12 dB) repliait à -54 dB sous un sinus de 7 kHz,
+    // audible comme un grain métallique dans les cymbales ; à 4x le repliement tombe sous -90 dB
+    const double osRate = sr * (double) (1 << kAnalogOs);
+    vca.prepare (osRate);
+    varimu.prepare (osRate);
+    xfmr.prepare (osRate);
+    tape.prepare (osRate);
     using OS = dsp::Oversampling<float>;
-    compOs = std::make_unique<OS> (2, 1, OS::filterHalfBandFIREquiripple, true, true);
-    satOs  = std::make_unique<OS> (2, 1, OS::filterHalfBandFIREquiripple, true, true);
+    compOs = std::make_unique<OS> (2, (size_t) kAnalogOs, OS::filterHalfBandFIREquiripple, true, true);
+    satOs  = std::make_unique<OS> (2, (size_t) kAnalogOs, OS::filterHalfBandFIREquiripple, true, true);
     compOs->initProcessing ((size_t) maxBlock); satOs->initProcessing ((size_t) maxBlock);
     compLatency = (int) std::lround (compOs->getLatencyInSamples());
     satLatency  = (int) std::lround (satOs->getLatencyInSamples());
@@ -351,7 +355,7 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
 
     syncLinksAudio();
     applyPowers();
-    if (resetMeters.exchange (false)) { loudOut.reset(); loudIn.reset(); truePeakMax = 0.0f; }
+    if (resetMeters.exchange (false)) { loudOut.reset(); loudIn.reset(); truePeakMax = 0.0f; eIn = eOut = 0.0; }
 
     float* L = buffer.getWritePointer (0);
     float* R = buffer.getWritePointer (1);
@@ -478,8 +482,17 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
     const bool power = pv ("power") > 0.5f;
     const bool match = pv ("mon_match") > 0.5f, delta = pv ("mon_delta") > 0.5f;
     {
-        const double li = loudIn.shortTerm, lo = loudOut.shortTerm;
-        if (li > -60.0 && lo > -60.0) matchDb = (float) jlimit (-30.0, 30.0, li - lo);
+        // Niveau égal : écart de sonie à long terme (énergie des blocs de 400 ms, moyenne glissante d'environ 8 s,
+        // figée dans les silences). La sonie à court terme suivait la musique comme un AGC : sur une montée ou un
+        // break, le master était corrigé à contre-temps et la comparaison A/B ne voulait plus rien dire.
+        const double mi = loudIn.momentary, mo = loudOut.momentary;
+        if (mi > -45.0 && mo > -70.0)
+        {
+            const double a = 1.0 - std::exp (-(double) n / (8.0 * sr));
+            eIn += (std::pow (10.0, mi * 0.1) - eIn) * a;
+            eOut += (std::pow (10.0, mo * 0.1) - eOut) * a;
+        }
+        if (eIn > 1e-12 && eOut > 1e-12) matchDb = (float) jlimit (-30.0, 30.0, 10.0 * std::log10 (eIn / eOut));
     }
     const double matchT = (match || delta) ? mm::dbToGain (matchDb.load()) : 1.0;
     const double aM = mm::coefMs (150.0, sr), aP = mm::coefMs (15.0, sr);
@@ -504,7 +517,7 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
         const double target = refOn && have ? 1.0 : 0.0;
         if (have || refSm > 0.0)
         {
-            const double lo = loudOut.shortTerm, rl = refLufs.load();
+            const double lo = eOut > 1e-12 ? 10.0 * std::log10 (eOut) : -200.0, rl = refLufs.load();   // sonie à long terme du master
             const double g = (lo > -60.0 && rl > -60.0) ? mm::dbToGain (jlimit (-24.0, 24.0, lo - rl)) : 1.0;
             const int rn = have ? refBuf.getNumSamples() : 0;
             const double aR = mm::coefMs (30.0, sr);
@@ -642,7 +655,7 @@ bool MasterMixProcessor::pollAnalysis()
     if (analyzer.state.load() != mm::MixAnalyzer::done) return false;
     analyzer.state = mm::MixAnalyzer::idle;
     const auto& r = analyzer.report;
-    if (r.isOutput) suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs);
+    if (r.isOutput) suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs, &analyzer.inputReport);
     else suggestions = mm::adviseMix (r, &targetLufs);
     ++analysisGeneration;
     return true;
@@ -674,10 +687,18 @@ void MasterMixProcessor::applySuggestion (int index)
                     const auto v = eq.bandValues (b);
                     if (v.used && v.type == c.type && std::abs (std::log2 (v.freq / c.freq)) < 0.35) { k = b; break; }
                 }
-                if (k < 0) k = eq.createBand (c.freq, c.gain, c.type);
+                float gain = c.gain;
+                if (k >= 0 && c.relative) gain = jlimit (-12.0f, 12.0f, (float) eq.bandValues (k).gain + c.gain);   // retouche
+                if (k >= 0 && c.relative)
+                {
+                    eq.setBandParam (k, "gain", gain);
+                    setParam ("eq_on", 1.0f);
+                    break;
+                }
+                if (k < 0) k = eq.createBand (c.freq, gain, c.type);
                 if (k < 0) break;
                 eq.setBandParam (k, "freq", c.freq);
-                eq.setBandParam (k, "gain", c.gain);
+                eq.setBandParam (k, "gain", gain);
                 eq.setBandParam (k, "q", c.q);
                 eq.setBandParam (k, "place", (float) c.place);
                 eq.setBandParam (k, "slope", (float) c.slope);
@@ -688,15 +709,68 @@ void MasterMixProcessor::applySuggestion (int index)
             }
         }
     }
+    if (std::isfinite (sg.planGain))
+        setParam ("lim_gain", (float) jlimit (-12.0, 30.0, sg.planGain - predictChainDb()));
     if (sg.module >= 0) selectedModule = sg.module;
     sg.applied = true;
     presetDirty = true;
 }
 
+// Sonie (pondération K, BS.1770) que la chaîne réglée à cet instant ajoute ou retire avant le limiteur,
+// calculée sur le spectre moyen du mix analysé (Mid et Side séparés pour les bandes M / S de l'EQ).
+double MasterMixProcessor::predictChainDb() const
+{
+    const auto& r = analyzer.inputReport;
+    double db = pv ("in_gain");
+    if (! r.valid) return db;
+    mm::Biquad ks, kh, lo, hi, air;
+    ks.kShelf (sr); kh.kHighPass (sr);
+    const bool eqOn = pv ("eq_on") > 0.5f;
+    lo.lowShelf1 (250.0, -pv ("tone_tilt") * 0.5, sr); hi.highShelf1 (4000.0, pv ("tone_tilt") * 0.5, sr); air.highShelf1 (10000.0, pv ("tone_air"), sr);
+    std::vector<std::pair<qmix::Design, int>> bands;
+    if (eqOn)
+        for (int b = 0; b < qmix::kNumBands; ++b)
+        {
+            const auto v = eq.bandValues (b);
+            if (! v.used || ! v.on) continue;
+            bands.push_back ({ qmix::designAnalog (v.type, v.freq, qmix::hasGain (v.type) ? v.gain : 0.0, v.q, v.slope), v.place });
+        }
+    double pin = 0, pout = 0;
+    for (int b = 0; b < mm::MixReport::kBands; ++b)
+    {
+        const double f = mm::MixReport::bandHz (b);
+        if (f > sr * 0.45) break;
+        const double P = std::pow (10.0, r.ltas[(size_t) b] / 10.0), Ps = std::min (P, std::pow (10.0, r.sideLtas[(size_t) b] / 10.0)), Pm = P - Ps;
+        const double kw = ks.mag2 (f, sr) * kh.mag2 (f, sr);
+        double gm = 1, gs = 1;
+        for (auto& [d, place] : bands)
+        {
+            const double m2 = qmix::analogMag2 (d, f);
+            if (place == qmix::mid) gm *= m2;
+            else if (place == qmix::side) gs *= m2;
+            else if (place == qmix::left || place == qmix::right) { gm *= 0.5 * (1.0 + m2); gs *= 0.5 * (1.0 + m2); }
+            else { gm *= m2; gs *= m2; }
+        }
+        const double t = eqOn ? lo.mag2 (f, sr) * hi.mag2 (f, sr) * air.mag2 (f, sr) : 1.0;
+        pin += P * kw; pout += (Pm * gm + Ps * gs) * t * kw;
+    }
+    if (pin > 0 && pout > 0) db += 10.0 * std::log10 (pout / pin);
+    // Vari-Mu : son gain de compensation est réglé à 80 % de la réduction visée, le reste est perdu
+    if (pv ("comp_on") > 0.5f && pv ("comp_type") > 0.5f) db -= 0.25 * pv ("vmu_makeup");
+    return db;
+}
+
 void MasterMixProcessor::applyAll()
 {
     const int keep = selectedModule.load();
-    for (int i = 0; i < (int) suggestions.size(); ++i) if (! suggestions[(size_t) i].title.startsWith (String::fromUTF8 ("Résonance"))) applySuggestion (i);   // les résonances restent à valider à l'oreille
+    // les résonances restent à valider à l'oreille ; le plan de volume passe en dernier, une fois la chaîne réglée
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < (int) suggestions.size(); ++i)
+        {
+            const auto& sg = suggestions[(size_t) i];
+            if (sg.title.startsWith (String::fromUTF8 ("Résonance")) || std::isfinite (sg.planGain) != (pass == 1)) continue;
+            applySuggestion (i);
+        }
     selectedModule = keep;
 }
 
@@ -727,6 +801,7 @@ void MasterMixProcessor::loadFactoryPreset (int index)
             if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
                 rp->setValueNotifyingHost (rp->getDefaultValue());
     setSubParam (multi, "multi", 1.0f);
+    setSubParam (multi, "phase", 1.0f);
     setSubParam (console, "autogain", 1.0f);
     // MasterMix
     for (auto* q : getParameters())
