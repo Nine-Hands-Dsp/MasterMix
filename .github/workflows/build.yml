@@ -18,7 +18,7 @@ jobs:
           path: build/MasterMix_artefacts/Release/VST3/
 
   macos:
-    runs-on: macos-15-intel     # les Mac arm64 de GitHub sont saturés ; binaire universel quand même
+    runs-on: macos-15     # runner arm64 (les Intel macos-15-intel étaient indisponibles) ; binaire universel quand même
     steps:
       - uses: actions/checkout@v5
       - name: Configure
