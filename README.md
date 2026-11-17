@@ -27,7 +27,7 @@ ENTRÉE → [CONSOLE · EQ · COMP · MULTI · STÉRÉO · BANDE] (ordre réglab
 | Limiteur | **LMix** (même code audio) : true peak garanti, 8 styles, suréchantillonnage jusqu'à 32x, écrêteur doux | Pro-L 2, Weiss |
 | Sortie | dither TPDF 16 / 24 bits avec mise en forme du bruit | — |
 
-Les étages non linéaires propres à MasterMix (VCA, Vari-Mu, transformateurs, bande) tournent en suréchantillonnage 2x à phase linéaire. La latence est compensée partout (bypass, delta, gain match).
+Les étages non linéaires propres à MasterMix (VCA, Vari-Mu, transformateurs, bande) tournent en suréchantillonnage 4x à phase linéaire. La latence est compensée partout (bypass, delta, gain match).
 
 ## Assistant de mastering
 
@@ -37,12 +37,16 @@ Aucun preset, aucune courbe de genre : l'assistant écoute **ce** mix (pendant l
 - **Dynamique** : sonie intégrée, PLR, LRA, transitoires, écart de niveau par bande (grave irrégulier), sibilances qui sautent par moments.
 - **Stéréo** : corrélation et Side dans le grave, risque de phase, image trop étroite.
 - **Santé du fichier** : écrêtage déjà présent, marge, composante continue.
-- **Volume final** : déduit de la densité du mix (un mix déjà dense supporte moins de limitation), réparti entre compression lente, limiteur et écrêteur, plafond -1 dBTP.
-- **Contrôler le master** : seconde écoute après traitement (réduction de gain du limiteur, PLR, true peak, grave tassé, aigus durcis) avec les corrections.
+- **Volume final** : le limiteur est rejoué sur tout le morceau pour trouver le gain le plus fort dont le travail reste inaudible, réparti entre compression lente, limiteur et écrêteur, plafond -1 dBTP.
+- **Contrôler le master** : seconde écoute après traitement (réduction de gain du limiteur, PLR, true peak, attaques et grave tassés, équilibre tonal déplacé) avec les corrections.
+- **Référence comparée** : la référence est analysée comme un mix, son spectre se superpose à celui du master, avec des pistes chiffrées pour s'en rapprocher.
+- **Mode album** : chaque titre (dans son propre MasterMix) s'ajoute à un album partagé ; sonie et couleur s'alignent sur les autres titres.
+- **Annuler et historique** : chaque application, passage A / B ou preset mémorise l'état complet ; retour en arrière à tout moment.
+- **Rapport de séance** : page HTML avec les mesures avant / après, les suggestions, le journal et tous les réglages retenus.
 
 ## Écoute
 
-Gain match (comparer à volume égal), Delta (n'entendre que ce que MasterMix change), Mono, Side, L, R, morceau de **référence** joué à volume égal, comparaisons **A / B** de tous les réglages, mesures EBU R128 (intégré, court terme, momentané, LRA, true peak, PLR), corrélation et goniomètre.
+Gain match (comparer à volume égal), Delta (n'entendre que ce que MasterMix change), Mono, Side, L, R, morceau de **référence** joué à volume égal, comparaisons **A / B** de tous les réglages, **Solo** d'un module ou d'une bande d'EQ (Mid, Side, L, R), écoute **codec** simulée (MP3 128, AAC 256) avec le true peak après codec, mesures EBU R128 (intégré, court terme, momentané, LRA, true peak, PLR), corrélation et goniomètre.
 
 ## Installation
 
