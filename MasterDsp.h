@@ -1,0 +1,364 @@
+#pragma once
+#include <cmath>
+#include <algorithm>
+#include <cstdint>
+
+//==============================================================================
+//  MasterMix (NINE HANDS | DSP) : étages propres à MasterMix, sans dépendance à JUCE
+//
+//  Les modules CONSOLE (PreMix), EQ (QMix), COMP opto + MULTI (CompMix) et LIMIT (LMix)
+//  utilisent les moteurs d'origine (engines/). Ce fichier contient les étages ajoutés :
+//
+//   - Entrée          : gain, inversion de polarité L / R, balance
+//   - Tonalité        : plateaux Baxandall du premier ordre (phase cohérente, pente douce 6 dB/oct)
+//                       « Tonalité » = inclinaison autour de ~1 kHz, « Air » = plateau aigu à 10 kHz
+//   - VCA discret     : deuxième étage de compression façon section discrète du Shadow Hills
+//                       Mastering Compressor (après l'opto) : ratios 1.2:1 à 20:1 à crans,
+//                       attaques et retours à crans, retour « Dual » (deux constantes de temps),
+//                       filtre de sidechain 90 Hz, genou doux, mélange parallèle
+//   - Transformateur  : sortie Nickel / Iron / Steel (clair / coloré / plus sale) :
+//                       Nickel : bas serré, haut poli, très peu d'harmoniques
+//                       Iron   : léger relief vers 110 Hz, harmoniques paires (étage classe A)
+//                       Steel  : léger relief vers 40 Hz, ouvert et détaillé, plus d'harmoniques
+//                       saturation du noyau dépendante de la fréquence (le flux croît quand la fréquence baisse)
+//   - Bande           : magnétophone de mastering 1/2" façon ATR-102 à 15 ou 30 ips :
+//                       bosse de tête, haut du spectre, saturation douce avec pré / désaccentuation
+//                       (les aigus se compriment avant les basses, comme sur une vraie bande)
+//   - Imageur         : largeur M/S et basses en mono par filtre elliptique (passe-haut sur le Side,
+//                       12 ou 24 dB/oct, principe des égaliseurs elliptiques de gravure vinyle)
+//==============================================================================
+namespace mm
+{
+    constexpr double kPi = 3.14159265358979323846;
+    inline double dbToGain (double d) { return std::pow (10.0, d * 0.05); }
+    inline double gainToDb (double g) { return 20.0 * std::log10 (std::max (g, 1.0e-12)); }
+    inline double coefMs (double ms, double fs) { return 1.0 - std::exp (-1.0 / (std::max (0.001, ms) * 0.001 * fs)); }
+
+    //------------------------------------------------------------------ biquad (double précision, forme transposée II)
+    struct Biquad
+    {
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+        void reset() { z1 = z2 = 0; }
+        inline double tick (double x) noexcept
+        {
+            const double y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        }
+        void set (double B0, double B1, double B2, double A0, double A1, double A2)
+        {
+            b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
+        }
+        void identity() { b0 = 1; b1 = b2 = a1 = a2 = 0; }
+        static double wOf (double f, double fs) { return 2.0 * kPi * std::min (f, fs * 0.49) / fs; }
+        void peak (double f, double q, double db, double fs)
+        {
+            const double A = std::pow (10.0, db / 40.0), w = wOf (f, fs), al = std::sin (w) / (2.0 * q), c = std::cos (w);
+            set (1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A);
+        }
+        void lowShelf (double f, double q, double db, double fs)
+        {
+            const double A = std::pow (10.0, db / 40.0), w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q), r = 2 * std::sqrt (A) * al;
+            set (A * ((A + 1) - (A - 1) * c + r), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - r),
+                 (A + 1) + (A - 1) * c + r, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - r);
+        }
+        void highShelf (double f, double q, double db, double fs)
+        {
+            const double A = std::pow (10.0, db / 40.0), w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q), r = 2 * std::sqrt (A) * al;
+            set (A * ((A + 1) + (A - 1) * c + r), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - r),
+                 (A + 1) - (A - 1) * c + r, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - r);
+        }
+        void highPass (double f, double q, double fs)
+        {
+            const double w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q);
+            set ((1 + c) * 0.5, -(1 + c), (1 + c) * 0.5, 1 + al, -2 * c, 1 - al);
+        }
+        void lowPass (double f, double q, double fs)
+        {
+            const double w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q);
+            set ((1 - c) * 0.5, 1 - c, (1 - c) * 0.5, 1 + al, -2 * c, 1 - al);
+        }
+        // plateaux du premier ordre (Baxandall) : gain « db » aux extrémités, milieu géométrique à f
+        void lowShelf1 (double f, double db, double fs)
+        {
+            const double a = std::pow (10.0, db / 40.0), K = std::tan (kPi * std::min (f, fs * 0.49) / fs);
+            set (1 + a * K, a * K - 1, 0, 1 + K / a, K / a - 1, 0);
+        }
+        void highShelf1 (double f, double db, double fs)
+        {
+            const double a = std::pow (10.0, db / 40.0), K = std::tan (kPi * std::min (f, fs * 0.49) / fs);
+            set (a + K, K - a, 0, 1 / a + K, K - 1 / a, 0);
+        }
+    };
+
+    //------------------------------------------------------------------ entrée
+    struct InputStage
+    {
+        double fs = 48000, g = 1, bal = 0, aS = 0.002;
+        void prepare (double sr) { fs = sr; aS = coefMs (20.0, fs); }
+        void process (float* L, float* R, int n, double gainDb, bool invL, bool invR, double balance /* -1..1 */)
+        {
+            const double gt = dbToGain (gainDb);
+            for (int i = 0; i < n; ++i)
+            {
+                g += (gt - g) * aS; bal += (balance - bal) * aS;
+                const double gl = g * std::min (1.0, 1.0 - bal) * (invL ? -1.0 : 1.0);
+                const double gr = g * std::min (1.0, 1.0 + bal) * (invR ? -1.0 : 1.0);
+                L[i] = (float) (L[i] * gl); R[i] = (float) (R[i] * gr);
+            }
+        }
+    };
+
+    //------------------------------------------------------------------ tonalité (Baxandall)
+    struct ToneStage
+    {
+        double fs = 48000, tilt = 0, air = 0, cTilt = 1e9, cAir = 1e9;
+        Biquad lo[2], hi[2], airF[2];
+        int count = 0;
+        void prepare (double sr) { fs = sr; for (auto* b : { lo, hi, airF }) for (int c = 0; c < 2; ++c) b[c].reset(); cTilt = cAir = 1e9; }
+        bool active() const { return std::abs (tilt) > 0.005 || std::abs (air) > 0.005; }
+        void process (float* L, float* R, int n, double tiltDb, double airDb)
+        {
+            for (int i = 0; i < n; i += 32)
+            {
+                const int m = std::min (32, n - i);
+                const double k = 1.0 - std::exp (-(double) m / (0.03 * fs));
+                tilt += (tiltDb - tilt) * k; air += (airDb - air) * k;
+                if (std::abs (tilt - cTilt) > 1e-4)
+                {
+                    cTilt = tilt;
+                    for (int c = 0; c < 2; ++c) { lo[c].lowShelf1 (250.0, -tilt * 0.5, fs); hi[c].highShelf1 (4000.0, tilt * 0.5, fs); }
+                }
+                if (std::abs (air - cAir) > 1e-4) { cAir = air; for (int c = 0; c < 2; ++c) airF[c].highShelf1 (10000.0, air, fs); }
+                if (! active()) continue;
+                for (int j = i; j < i + m; ++j)
+                {
+                    L[j] = (float) airF[0].tick (hi[0].tick (lo[0].tick (L[j])));
+                    R[j] = (float) airF[1].tick (hi[1].tick (lo[1].tick (R[j])));
+                }
+            }
+        }
+    };
+
+    //------------------------------------------------------------------ VCA discret (2e étage façon Shadow Hills)
+    struct VcaComp
+    {
+        static constexpr int kRatios = 8, kAttacks = 6, kReleases = 6;
+        static double ratioAt (int i)   { static const double r[kRatios] = { 1.2, 1.5, 2.0, 3.0, 4.0, 6.0, 10.0, 20.0 }; return r[std::clamp (i, 0, kRatios - 1)]; }
+        static double attackAt (int i)  { static const double a[kAttacks] = { 0.1, 0.3, 1.0, 3.0, 10.0, 30.0 }; return a[std::clamp (i, 0, kAttacks - 1)]; }
+        static double releaseAt (int i) { static const double r[kReleases] = { 100.0, 250.0, 500.0, 800.0, 1200.0, -1.0 }; return r[std::clamp (i, 0, kReleases - 1)]; }  // -1 = Dual
+
+        double fs = 48000, env = 0, slow = 0, gr = 0, mixS = 1, mkS = 1;
+        Biquad hp[2];
+        bool hpOn = false;
+        void prepare (double sr) { fs = sr; env = slow = gr = 0; for (auto& h : hp) { h.highPass (90.0, 0.7071, fs); h.reset(); } }
+        void process (float* L, float* R, int n, double threshDb, int ratioIdx, int atkIdx, int relIdx, double makeupDb, double mix, bool scHpf)
+        {
+            const double ratio = ratioAt (ratioIdx), slope = 1.0 - 1.0 / ratio, knee = 6.0;
+            const double aA = coefMs (attackAt (atkIdx), fs);
+            const double relMs = releaseAt (relIdx);
+            const bool dual = relMs < 0;
+            const double aR = coefMs (dual ? 60.0 : relMs, fs);
+            const double aSA = coefMs (350.0, fs), aSR = coefMs (1500.0, fs);
+            const double mkT = dbToGain (makeupDb), aS = coefMs (20.0, fs);
+            for (int i = 0; i < n; ++i)
+            {
+                double l = L[i], r = R[i];
+                double dl = l, dr = r;
+                if (scHpf) { dl = hp[0].tick (l); dr = hp[1].tick (r); }
+                const double x = gainToDb (std::max (std::abs (dl), std::abs (dr)) + 1e-12);
+                const double over = x - threshDb;
+                double want = 0;
+                if (over > knee * 0.5) want = over * slope;
+                else if (over > -knee * 0.5) { const double t = over + knee * 0.5; want = slope * t * t / (2.0 * knee); }
+                env += (want - env) * (want > env ? aA : aR);
+                if (dual) { slow += (env * 0.7 - slow) * (env * 0.7 > slow ? aSA : aSR); gr = std::max (env, slow); }
+                else gr = env;
+                mixS += (mix - mixS) * aS; mkS += (mkT - mkS) * aS;
+                const double g = dbToGain (-gr) * mkS;
+                L[i] = (float) (l * (1.0 - mixS) + l * g * mixS);
+                R[i] = (float) (r * (1.0 - mixS) + r * g * mixS);
+            }
+        }
+    };
+
+    //------------------------------------------------------------------ Vari-Mu à lampes (façon Manley Variable Mu, version mastering)
+    //  Le gain d'une lampe à pente variable baisse quand sa polarisation augmente : le taux de compression
+    //  croît avec le niveau (genou très large, ~1.5:1 au seuil puis vers 6:1 au-delà de 15 dB). Étage push-pull :
+    //  les harmoniques paires s'annulent, une légère 3e apparaît avec la réduction de gain.
+    //  Attaque à 11 crans (25 à 70 ms), retour à 5 crans (0.2 / 0.4 / 0.6 / 4 / 8 s) avec deux constantes de temps
+    //  pour les retours longs (comme le circuit RC de la cellule), mode « Compress » (genou doux) ou « Limit ».
+    struct VariMu
+    {
+        static constexpr int kAttacks = 11, kReleases = 5;
+        static double attackAt (int i)  { return 25.0 + 4.5 * std::clamp (i, 0, kAttacks - 1); }
+        static double releaseAt (int i) { static const double r[kReleases] = { 200.0, 400.0, 600.0, 4000.0, 8000.0 }; return r[std::clamp (i, 0, kReleases - 1)]; }
+        double fs = 48000, env = 0, envSlow = 0, gr = 0, mkS = 1, mixS = 1, rms = 0;
+        Biquad hp[2];
+        void prepare (double sr) { fs = sr; env = envSlow = gr = rms = 0; for (auto& h : hp) { h.highPass (100.0, 0.7071, fs); h.reset(); } }
+        void process (float* L, float* R, int n, double threshDb, int atkIdx, int relIdx, bool limitMode, double makeupDb, double mix, bool scHpf)
+        {
+            const double aA = coefMs (attackAt (atkIdx), fs), relMs = releaseAt (relIdx);
+            const double aR = coefMs (std::min (relMs, 600.0), fs), aSR = coefMs (relMs, fs), aRms = coefMs (8.0, fs);
+            const double mkT = dbToGain (makeupDb), aS = coefMs (20.0, fs);
+            for (int i = 0; i < n; ++i)
+            {
+                const double l = L[i], r = R[i];
+                const double dl = scHpf ? hp[0].tick (l) : l, dr = scHpf ? hp[1].tick (r) : r;
+                rms += (0.5 * (dl * dl + dr * dr) - rms) * aRms;                     // détection quasi efficace (cellule à redresseur + RC)
+                const double x = 10.0 * std::log10 (rms * 2.0 + 1e-24);
+                const double over = std::max (0.0, x - threshDb);
+                // pente variable : taux qui augmente avec le dépassement
+                const double want = limitMode ? over * (1.0 - 1.0 / (4.0 + over * 0.6))
+                                              : over * (1.0 - 1.0 / (1.5 + over * 0.30)) * (1.0 - std::exp (-over * 0.35));
+                env += (want - env) * (want > env ? aA : aR);
+                envSlow += (env - envSlow) * (env > envSlow ? aA * 0.25 : aSR);
+                gr = relMs > 1000.0 ? std::max (env * 0.55, envSlow) : env;
+                mkS += (mkT - mkS) * aS; mixS += (mix - mixS) * aS;
+                const double g = dbToGain (-gr) * mkS;
+                // non-linéarité push-pull : 3e harmonique proportionnelle à la réduction de gain
+                const double k3 = 0.006 + 0.004 * std::min (gr, 12.0);
+                const double yl = l * g, yr = r * g;
+                const double sl = yl - k3 * yl * yl * yl, sr2 = yr - k3 * yr * yr * yr;
+                L[i] = (float) (l + (sl - l) * mixS);
+                R[i] = (float) (r + (sr2 - r) * mixS);
+            }
+        }
+    };
+
+    //------------------------------------------------------------------ transformateur de sortie Nickel / Iron / Steel
+    struct Transformer
+    {
+        enum Type { off = 0, nickel, iron, steel, numTypes };
+        double fs = 48000, dc[2] {}, dcY[2] {}, flux[2] {}, aDc = 0.001, aFlux = 0.01, drv = 0;
+        Biquad lowA[2], lowB[2], top[2];
+        int curType = -1;
+        void prepare (double sr)
+        {
+            fs = sr; aDc = coefMs (1000.0 / (2 * kPi * 8.0), fs); curType = -1;
+            for (int c = 0; c < 2; ++c) { dc[c] = dcY[c] = flux[c] = 0; lowA[c].reset(); lowB[c].reset(); top[c].reset(); }
+        }
+        void design (int t)
+        {
+            curType = t;
+            for (int c = 0; c < 2; ++c)
+            {
+                switch (t)
+                {
+                    case nickel: lowA[c].lowShelf (55.0, 0.7, 0.35, fs); lowB[c].peak (180.0, 0.9, -0.15, fs); top[c].highShelf (12000.0, 0.6, 0.45, fs); aFlux = coefMs (1000.0 / (2 * kPi * 35.0), fs); break;
+                    case iron:   lowA[c].peak (110.0, 0.8, 0.8, fs);     lowB[c].peak (3800.0, 0.6, 0.3, fs);   top[c].highShelf (17000.0, 0.7, -0.25, fs); aFlux = coefMs (1000.0 / (2 * kPi * 60.0), fs); break;
+                    case steel:  lowA[c].peak (40.0, 0.9, 1.0, fs);      lowB[c].peak (7000.0, 0.7, 0.25, fs);  top[c].highShelf (11000.0, 0.6, 0.35, fs); aFlux = coefMs (1000.0 / (2 * kPi * 80.0), fs); break;
+                    default:     lowA[c].identity(); lowB[c].identity(); top[c].identity(); break;
+                }
+            }
+        }
+        void process (float* L, float* R, int n, int type, double drive01)
+        {
+            if (type != curType) design (type);
+            if (type == off) return;
+            // dosage des non-linéarités par type : (paires, impaires, saturation du noyau)
+            static const double k2[numTypes] = { 0, 0.0012, 0.0075, 0.0030 };
+            static const double k3[numTypes] = { 0, 0.0015, 0.0025, 0.0100 };
+            static const double kc[numTypes] = { 0, 0.05, 0.12, 0.25 };
+            const double d = 0.25 + 3.0 * drive01;
+            float* ch[2] = { L, R };
+            for (int c = 0; c < 2; ++c)
+            {
+                float* x = ch[c];
+                for (int i = 0; i < n; ++i)
+                {
+                    double v = lowB[c].tick (lowA[c].tick (x[i]));
+                    // saturation du noyau : le flux (signal intégré, dominé par le grave) sature
+                    flux[c] += (v - flux[c]) * aFlux;
+                    const double fl = flux[c] * d * 2.0;
+                    const double core = (std::tanh (fl) - fl) / (d * 2.0) * kc[type];
+                    v += core;
+                    // étage de sortie : paires (classe A) et impaires
+                    const double vd = v * d;
+                    double y = v + (k2[type] * vd * vd - k3[type] * vd * vd * vd) / d;
+                    // filtre continu (retire la composante continue des harmoniques paires)
+                    const double out = y - dc[c] + (1.0 - aDc) * dcY[c];
+                    dc[c] = y; dcY[c] = out;
+                    x[i] = (float) top[c].tick (out);
+                }
+            }
+        }
+        static const char* name (int t) { static const char* n[numTypes] = { "Off", "Nickel", "Iron", "Steel" }; return n[std::clamp (t, 0, numTypes - 1)]; }
+    };
+
+    //------------------------------------------------------------------ bande 1/2" façon ATR-102 (à appeler au double de la fréquence)
+    struct Tape
+    {
+        double fs = 96000, h[2] {}, aH = 0.5, drv = 1, drvT = 1, mixS = 0, aS = 0.001;
+        Biquad bump[2], dip[2], hf[2], lp[2], pre[2], post[2];
+        int curSpeed = -1;
+        void prepare (double sr)
+        {
+            fs = sr; curSpeed = -1; aS = coefMs (25.0, fs);
+            for (int c = 0; c < 2; ++c) { h[c] = 0; for (auto* b : { bump, dip, hf, lp, pre, post }) b[c].reset(); }
+        }
+        void design (int speed /* 0 = 15 ips, 1 = 30 ips */)
+        {
+            curSpeed = speed;
+            for (int c = 0; c < 2; ++c)
+            {
+                if (speed == 0) { bump[c].peak (48.0, 1.2, 1.3, fs); dip[c].peak (24.0, 1.4, -1.0, fs); hf[c].highShelf (15000.0, 0.7, -0.6, fs); lp[c].lowPass (std::min (24000.0, fs * 0.45), 0.6, fs); }
+                else            { bump[c].peak (95.0, 1.0, 0.8, fs); dip[c].peak (40.0, 1.2, -0.7, fs); hf[c].highShelf (12000.0, 0.7, 0.2, fs); lp[c].lowPass (std::min (30000.0, fs * 0.45), 0.6, fs); }
+                pre[c].highShelf1 (3200.0, speed == 0 ? 7.0 : 5.0, fs);    // accentuation d'enregistrement
+                post[c].highShelf1 (3200.0, speed == 0 ? -7.0 : -5.0, fs); // désaccentuation de lecture
+            }
+        }
+        // drive en dB (0..+12), mix 0..1
+        void process (float* L, float* R, int n, int speed, double driveDb, double mix)
+        {
+            if (speed != curSpeed) design (speed);
+            drvT = dbToGain (driveDb - 6.0);
+            float* ch[2] = { L, R };
+            for (int i = 0; i < n; ++i)
+            {
+                drv += (drvT - drv) * aS; mixS += (mix - mixS) * aS;
+                for (int c = 0; c < 2; ++c)
+                {
+                    const double x = ch[c][i];
+                    double v = pre[c].tick (x) * drv;
+                    // saturation douce avec une légère mémoire (hystérésis approchée)
+                    const double u = v + 0.12 * h[c];
+                    const double s = u / std::sqrt (1.0 + u * u);
+                    h[c] = s - u * 0.9;
+                    v = post[c].tick (s / drv);
+                    v = lp[c].tick (hf[c].tick (dip[c].tick (bump[c].tick (v))));
+                    ch[c][i] = (float) (x + (v - x) * mixS);
+                }
+            }
+        }
+    };
+
+    //------------------------------------------------------------------ imageur stéréo
+    struct Imager
+    {
+        double fs = 48000, w = 1, aS = 0.001, curF = -1; int curOrder = -1;
+        Biquad hp1, hp2;
+        void prepare (double sr) { fs = sr; aS = coefMs (30.0, fs); curF = -1; hp1.reset(); hp2.reset(); }
+        // width 0..2, monoHz <= 20 : pas de basses en mono ; order 0 = 12 dB/oct, 1 = 24 dB/oct
+        void process (float* L, float* R, int n, double width, double monoHz, int order)
+        {
+            const bool mono = monoHz > 20.5;
+            if (mono && (std::abs (monoHz - curF) > 0.01 || order != curOrder))
+            {
+                curF = monoHz; curOrder = order;
+                if (order == 0) { hp1.highPass (monoHz, 0.7071, fs); hp2.identity(); }
+                else { hp1.highPass (monoHz, 0.5412, fs); hp2.highPass (monoHz, 1.3066, fs); }
+            }
+            for (int i = 0; i < n; ++i)
+            {
+                w += (width - w) * aS;
+                const double m = 0.5 * (L[i] + R[i]);
+                double s = 0.5 * (L[i] - R[i]);
+                if (mono) s = hp2.tick (hp1.tick (s));
+                s *= w;
+                L[i] = (float) (m + s); R[i] = (float) (m - s);
+            }
+        }
+    };
+}

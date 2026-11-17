@@ -1,0 +1,210 @@
+#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_dsp/juce_dsp.h>
+#include <array>
+#include <atomic>
+#include "MasterDsp.h"
+#include "MixAdvisor.h"
+#include "engines/qmix/PluginProcessor.h"
+#include "engines/lmix/PluginProcessor.h"
+#include "engines/compmix/PluginProcessor.h"
+#include "engines/premix/PluginProcessor.h"
+
+//==============================================================================
+//  MasterMix (NINE HANDS | DSP) : suite de mastering en un seul plugin
+//
+//  ENTRÉE -> [CONSOLE (PreMix) · EQ (QMix + tonalité Baxandall) · COMP (CompMix opto -> VCA -> transfo)
+//             · MULTI (CompMix multibande) · STÉRÉO (imageur) · SAT (bande ATR)]  (ordre réglable)
+//          -> LIMIT (LMix, true peak, dither) -> écoute (gain match, delta, mono / M / S, référence)
+//==============================================================================
+class MasterMixProcessor : public juce::AudioProcessor, private juce::Timer
+{
+public:
+    MasterMixProcessor();
+    ~MasterMixProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override;
+    int getCurrentProgram() override { return juce::jmax (0, currentPreset.load()); }
+    void setCurrentProgram (int index) override;
+    const juce::String getProgramName (int index) override;
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    //------------------------------------------------------------------ moteurs d'origine (même code audio que les plugins seuls)
+    QmixProcessor eq;
+    LmixProcessor lim;
+    CompMixProcessor comp, multi;
+    PreMixProcessor console;
+
+    //------------------------------------------------------------------ paramètres de MasterMix (automatisables)
+    juce::AudioProcessorValueTreeState apvts;
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    float pv (const char* id) const { return apvts.getRawParameterValue (id)->load (std::memory_order_relaxed); }
+    void setParam (const juce::String& id, float realValue);                 // thread de messages
+    static void setSubParam (juce::AudioProcessor& p, const juce::String& id, float realValue);
+
+    //------------------------------------------------------------------ modules et ordre de la chaîne
+    enum Module { mIn = 0, mConsole, mEq, mComp, mMulti, mStereo, mSat, mLimit, mOut, numModules };
+    static constexpr int kMovable = 6;                       // CONSOLE .. SAT (l'entrée reste en tête, le limiteur et la sortie en fin)
+    std::array<std::atomic<int>, kMovable> order;            // modules mConsole..mSat
+    juce::String orderString() const;
+    void setOrderFromString (const juce::String&);
+    void moveModule (int fromSlot, int toSlot);              // thread de messages
+    static const char* moduleOnParam (int m);
+    bool moduleOn (int m) const;
+
+    //------------------------------------------------------------------ mesures (thread audio -> interface, sans verrou)
+    struct HistPoint { float inDb, outDb, grComp, grVca, grMb, grLim; };
+    static constexpr int kHistRate = 100, kHistFifo = 4096;
+    juce::AbstractFifo histFifo { kHistFifo };
+    std::array<HistPoint, kHistFifo> histData {};
+    int pullHistory (HistPoint* dst, int maxN);
+
+    static constexpr int kScopeFifo = 8192;
+    juce::AbstractFifo scopeFifo { kScopeFifo };
+    std::array<std::pair<float, float>, kScopeFifo> scopeData {};
+    int pullScope (std::pair<float, float>* dst, int maxN);
+
+    std::atomic<float> inPeak[2], outPeak[2];
+    std::atomic<float> vcaGr { 0.0f }, muGr { 0.0f }, corr { 1.0f }, sideRatio { 0.0f };
+    lmix::Loudness loudOut, loudIn;
+    std::atomic<float> momentary { -200.0f }, shortTerm { -200.0f }, truePeakMax { 0.0f }, matchDb { 0.0f };
+    std::atomic<bool> resetMeters { false };
+    std::atomic<double> currentRate { 48000.0 };
+    std::atomic<int> latencyNow { 0 };
+
+    //------------------------------------------------------------------ morceau de référence (A/B à volume égal)
+    bool loadReference (const juce::File& f, juce::String& error);           // thread de messages
+    void clearReference();
+    juce::String referenceName() const { const juce::SpinLock::ScopedLockType l (refLock); return refName; }
+    bool hasReference() const { return refReady.load(); }
+    std::atomic<float> refLufs { -200.0f };
+
+    //------------------------------------------------------------------ analyse du mix et suggestions
+    mm::MixAnalyzer analyzer;
+    std::vector<mm::Suggestion> suggestions;               // thread de messages
+    void startAnalysis (bool outputCheck);
+    void finishAnalysis();
+    bool pollAnalysis();                                     // thread de messages : true quand de nouvelles suggestions sont prêtes
+    void applySuggestion (int index);
+    void applyAll();
+    int  analysisGeneration = 0;
+    float targetLufs = -200.0f;                              // sonie visée par la dernière analyse du mix
+
+    //------------------------------------------------------------------ comparaisons A / B (réglages complets)
+    std::atomic<int> abSlot { 0 };
+    void switchAB (int slot);                                // thread de messages
+
+    //------------------------------------------------------------------ réglages de l'interface (enregistrés avec le projet)
+    std::atomic<int> uiSizeIdx { -1 };       // -1 = taille par défaut (60 %)
+    std::atomic<int> glowIdx { 2 };          // 25 / 50 / 75 / 100 %
+    std::atomic<int> targetIdx { 0 };
+    std::atomic<int> selectedModule { mEq };
+    std::atomic<int> selectedBand { -1 };
+    std::atomic<int> newBandPlace { 0 };     // placement des nouvelles bandes d'EQ (stéréo / mid / side)
+    std::atomic<int> currentPreset { 0 };
+    std::atomic<bool> presetDirty { false };
+    juce::String presetName { "Neutre" };
+
+    //------------------------------------------------------------------ presets
+    struct PresetBand { int type; float freq, gain, q; int place = 0; int slope = 3; };
+    struct FactoryPreset
+    {
+        const char* name;
+        std::vector<std::pair<const char*, float>> values;   // paramètres de MasterMix
+        std::vector<PresetBand> bands;                       // bandes de l'EQ
+        int eqMode = qmix::linearPhase;
+        bool multi = false;
+    };
+    static const std::vector<FactoryPreset>& factoryPresets();
+    void loadFactoryPreset (int index);
+    juce::ValueTree saveFullTree() const;
+    void loadFullTree (const juce::ValueTree& t, bool includeUi);
+
+    //------------------------------------------------------------------ MIDI Learn (aucun CC par défaut)
+    static constexpr int kMaxParams = 96;
+    std::atomic<int> learnParam { -1 };
+    std::atomic<int> ccMap[128];
+    std::atomic<int> lastLearnedCc { -1 };
+    int  paramIndexOf (const juce::String& id) const;
+    int  ccForParam (int paramIndex) const;
+    void clearMidiFor (int paramIndex);
+    std::atomic<int> midiActivity { 0 };
+
+private:
+    void timerCallback() override;
+    std::atomic<float> pendingValue[kMaxParams];
+    std::atomic<bool>  pendingSet[kMaxParams];
+    std::atomic<int>   ccMin[128], ccMax[128];
+
+    // liens paramètre MasterMix <-> paramètre d'un moteur (même plage : valeurs normalisées identiques)
+    struct Link
+    {
+        juce::RangedAudioParameter* m = nullptr; juce::RangedAudioParameter* s = nullptr;
+        std::atomic<float> lastM { -1.0f }, lastS { -1.0f };
+    };
+    std::vector<std::unique_ptr<Link>> links;
+    void addLink (const char* masterId, juce::AudioProcessor& p, const char* subId);
+    void syncLinksAudio();
+    void syncLinksMessage();
+    void forceMasterToSubs();
+    // interrupteurs des modules -> « power » des moteurs
+    void applyPowers();
+    float lastPow[5] { -1, -1, -1, -1, -1 };
+
+    int totalLatency() const;
+    juce::MidiBuffer noMidi;
+    juce::AudioBuffer<float> work;
+
+    double sr = 48000.0;
+    int maxBlock = 512;
+    mm::InputStage input;
+    mm::ToneStage tone;
+    mm::VcaComp vca;
+    mm::VariMu varimu;
+    mm::Transformer xfmr;
+    mm::Tape tape;
+    mm::Imager imager;
+    std::unique_ptr<juce::dsp::Oversampling<float>> satOs, compOs;
+    int satLatency = 0, compLatency = 0;
+
+    // chemin sec retardé (bypass global, delta, gain match)
+    juce::AudioBuffer<float> dry;
+    int dryPos = 0;
+    double powerSm = 1.0, matchSm = 1.0, deltaSm = 0.0;
+    double corrLR = 0, corrLL = 1e-9, corrRR = 1e-9, msM = 1e-9, msS = 0;
+    int histCount = 0;
+    float histIn = -120, histOut = -120;
+    int scopeDecim = 0;
+
+    // référence
+    mutable juce::SpinLock refLock;
+    juce::AudioBuffer<float> refBuf;
+    juce::String refName;
+    std::atomic<bool> refReady { false };
+    int refPos = 0;
+    double refSm = 0.0;
+
+    // A / B
+    juce::ValueTree abState[2];
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MasterMixProcessor)
+};

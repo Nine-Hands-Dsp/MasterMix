@@ -1,0 +1,873 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace juce;
+
+//==============================================================================
+namespace
+{
+    NormalisableRange<float> logRange (float lo, float hi, float step = 0.0f)
+    {
+        NormalisableRange<float> r (lo, hi,
+            [] (float a, float b, float v) { return a * std::pow (b / a, v); },
+            [] (float a, float b, float x) { return std::log (x / a) / std::log (b / a); });
+        if (step > 0) r.interval = step;
+        return r;
+    }
+    String dbTxt (float v, int) { return (v > 0.04f ? "+" : "") + String (std::abs (v) < 0.05f ? 0.0f : v, 1) + " dB"; }
+    String pcTxt (float v, int) { return String ((int) std::round (v)) + " %"; }
+}
+
+AudioProcessorValueTreeState::ParameterLayout MasterMixProcessor::createLayout()
+{
+    AudioProcessorValueTreeState::ParameterLayout l;
+    using F = AudioParameterFloat; using B = AudioParameterBool; using C = AudioParameterChoice; using A = AudioParameterFloatAttributes;
+    auto f = [&] (const char* id, const char* name, NormalisableRange<float> r, float def, A a = A().withStringFromValueFunction (dbTxt))
+             { l.add (std::make_unique<F> (ParameterID { id, 1 }, name, r, def, a)); };
+    auto b = [&] (const char* id, const char* name, bool def) { l.add (std::make_unique<B> (ParameterID { id, 1 }, name, def)); };
+    auto c = [&] (const char* id, const char* name, StringArray ch, int def) { l.add (std::make_unique<C> (ParameterID { id, 1 }, name, ch, def)); };
+    const auto pc = A().withStringFromValueFunction (pcTxt);
+
+    b ("power", "Power", true);
+    // entrée
+    f ("in_gain", "Input Gain", NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f);
+    b ("in_invL", "Input Polarity L", false);
+    b ("in_invR", "Input Polarity R", false);
+    f ("in_bal", "Input Balance", NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 0.0f,
+       A().withStringFromValueFunction ([] (float v, int) { return std::abs (v) < 0.5f ? String ("C") : (v < 0 ? "L " : "R ") + String ((int) std::round (std::abs (v))); }));
+    // console (PreMix)
+    b ("con_on", "Console On", true);
+    c ("con_model", "Console Model", StringArray { "Tube", "Transistor", "Op-Amp", "Neve VR Legend", "SSL 4000 G", "Digital" }, 3);
+    f ("con_drive", "Console Drive", NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f);
+    f ("con_out", "Console Output", NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f);
+    f ("con_mix", "Console Mix", NormalisableRange<float> (0.0f, 100.0f, 0.01f), 100.0f, pc);
+    // EQ (QMix) + tonalité Baxandall
+    b ("eq_on", "EQ On", true);
+    f ("tone_tilt", "Tone Tilt", NormalisableRange<float> (-6.0f, 6.0f, 0.01f), 0.0f);
+    f ("tone_air", "Air", NormalisableRange<float> (-3.0f, 6.0f, 0.01f), 0.0f);
+    // compression : opto (CompMix) ou Vari-Mu, puis VCA discret, puis transformateur de sortie
+    b ("comp_on", "Comp On", true);
+    c ("comp_type", "Comp Stage 1", StringArray { "Opto", "Vari-Mu" }, 0);
+    f ("comp_peak", "Opto Peak Reduction", NormalisableRange<float> (0.0f, 100.0f, 0.01f), 0.0f, pc);
+    f ("comp_gain", "Opto Gain", NormalisableRange<float> (0.0f, 100.0f, 0.01f), 50.0f, pc);
+    f ("vmu_thresh", "Vari-Mu Threshold", NormalisableRange<float> (-40.0f, 0.0f, 0.01f), -12.0f);
+    c ("vmu_attack", "Vari-Mu Attack", StringArray { "25 ms", "30 ms", "34 ms", "39 ms", "43 ms", "48 ms", "52 ms", "57 ms", "61 ms", "66 ms", "70 ms" }, 5);
+    c ("vmu_release", "Vari-Mu Recovery", StringArray { "0.2 s", "0.4 s", "0.6 s", "4 s", "8 s" }, 2);
+    b ("vmu_limit", "Vari-Mu Limit", false);
+    f ("vmu_makeup", "Vari-Mu Makeup", NormalisableRange<float> (0.0f, 12.0f, 0.01f), 0.0f);
+    b ("vca_on", "VCA On", false);
+    f ("vca_thresh", "VCA Threshold", NormalisableRange<float> (-40.0f, 0.0f, 0.01f), -10.0f);
+    c ("vca_ratio", "VCA Ratio", StringArray { "1.2:1", "1.5:1", "2:1", "3:1", "4:1", "6:1", "10:1", "20:1" }, 2);
+    c ("vca_attack", "VCA Attack", StringArray { "0.1 ms", "0.3 ms", "1 ms", "3 ms", "10 ms", "30 ms" }, 5);
+    c ("vca_release", "VCA Recovery", StringArray { "0.1 s", "0.25 s", "0.5 s", "0.8 s", "1.2 s", "Dual" }, 5);
+    f ("vca_makeup", "VCA Makeup", NormalisableRange<float> (0.0f, 12.0f, 0.01f), 0.0f);
+    f ("vca_mix", "VCA Mix", NormalisableRange<float> (0.0f, 100.0f, 0.01f), 100.0f, pc);
+    b ("vca_sc", "Sidechain HPF", true);
+    c ("xfmr_type", "Output Transformer", StringArray { "Off", "Nickel", "Iron", "Steel" }, 1);
+    f ("xfmr_drive", "Transformer Drive", NormalisableRange<float> (0.0f, 100.0f, 0.01f), 25.0f, pc);
+    // multibande (CompMix en mode multibande)
+    b ("mb_on", "Multiband On", false);
+    // stéréo
+    b ("st_on", "Stereo On", true);
+    f ("st_width", "Width", NormalisableRange<float> (0.0f, 200.0f, 0.1f), 100.0f, pc);
+    f ("st_mono", "Mono Bass", logRange (20.0f, 300.0f, 0.1f), 20.0f,
+       A().withStringFromValueFunction ([] (float v, int) { return v <= 20.5f ? String ("Off") : String ((int) std::round (v)) + " Hz"; }));
+    c ("st_slope", "Mono Bass Slope", StringArray { "12 dB/oct", "24 dB/oct" }, 0);
+    // bande
+    b ("sat_on", "Tape On", false);
+    c ("tape_speed", "Tape Speed", StringArray { "15 ips", "30 ips" }, 1);
+    f ("tape_drive", "Tape Drive", NormalisableRange<float> (0.0f, 12.0f, 0.01f), 3.0f);
+    f ("tape_mix", "Tape Mix", NormalisableRange<float> (0.0f, 100.0f, 0.01f), 100.0f, pc);
+    // limiteur (LMix) : mêmes plages que LMix (valeurs normalisées identiques)
+    b ("lim_on", "Limiter On", true);
+    f ("lim_gain", "Limiter Gain", NormalisableRange<float> (-12.0f, 30.0f, 0.01f), 0.0f);
+    f ("lim_ceiling", "Ceiling", NormalisableRange<float> (-30.0f, 0.0f, 0.01f, 2.2f), -1.0f);
+    StringArray styles; for (int s = 0; s < lmix::numStyles; ++s) styles.add (lmix::styleName (s));
+    c ("lim_style", "Limiter Style", styles, (int) lmix::modern);
+    f ("lim_transient", "Limiter Transient", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, pc);
+    b ("lim_tp", "True Peak", true);
+    c ("lim_dither", "Dither", StringArray { "Off", "16 bit", "24 bit" }, 0);
+    // écoute
+    b ("mon_match", "Gain Match", false);
+    b ("mon_delta", "Delta", false);
+    c ("mon_listen", "Listen", StringArray { "Stereo", "Mono", "Side", "Left", "Right" }, 0);
+    b ("mon_ref", "Reference", false);
+    return l;
+}
+
+//==============================================================================
+MasterMixProcessor::MasterMixProcessor()
+    : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true)
+                                       .withOutput ("Output", AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "MASTERMIX", createLayout())
+{
+    for (auto& x : ccMap) x = -1;
+    for (auto& x : ccMin) x = 0;
+    for (auto& x : ccMax) x = 127;
+    for (int i = 0; i < kMaxParams; ++i) { pendingValue[i] = 0.0f; pendingSet[i] = false; }
+    for (auto& p : inPeak) p = 0.0f;
+    for (auto& p : outPeak) p = 0.0f;
+    for (int i = 0; i < kMovable; ++i) order[(size_t) i] = mConsole + i;
+
+    // réglages de départ des moteurs pour le mastering
+    setSubParam (multi, "multi", 1.0f);
+    setSubParam (console, "autogain", 1.0f);
+    eq.phaseMode = qmix::linearPhase;
+    eq.lpQuality = 1;
+
+    addLink ("con_model", console, "model");
+    addLink ("con_drive", console, "input");
+    addLink ("con_out", console, "output");
+    addLink ("con_mix", console, "mix");
+    addLink ("comp_peak", comp, "peak");
+    addLink ("comp_gain", comp, "gain");
+    addLink ("lim_gain", lim, "gain");
+    addLink ("lim_ceiling", lim, "ceiling");
+    addLink ("lim_style", lim, "style");
+    addLink ("lim_transient", lim, "transient");
+    addLink ("lim_tp", lim, "truePeak");
+    addLink ("lim_dither", lim, "dither");
+    forceMasterToSubs();
+    startTimerHz (30);
+}
+
+MasterMixProcessor::~MasterMixProcessor() { stopTimer(); }
+
+bool MasterMixProcessor::isBusesLayoutSupported (const BusesLayout& l) const
+{
+    return l.getMainOutputChannelSet() == AudioChannelSet::stereo() && l.getMainInputChannelSet() == AudioChannelSet::stereo();
+}
+
+//------------------------------------------------------------------ liens MasterMix <-> moteurs
+void MasterMixProcessor::addLink (const char* masterId, AudioProcessor& p, const char* subId)
+{
+    auto k = std::make_unique<Link>();
+    k->m = apvts.getParameter (masterId);
+    for (auto* q : p.getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+            if (rp->paramID == subId) k->s = rp;
+    jassert (k->m != nullptr && k->s != nullptr);
+    if (k->m != nullptr && k->s != nullptr) links.push_back (std::move (k));
+}
+
+void MasterMixProcessor::syncLinksAudio()
+{
+    for (auto& k : links)
+    {
+        const float vm = k->m->getValue();
+        if (vm != k->lastM.load (std::memory_order_relaxed))
+        {
+            k->lastM = vm; k->lastS = vm;
+            if (k->s->getValue() != vm) k->s->setValueNotifyingHost (vm);
+        }
+    }
+}
+
+void MasterMixProcessor::syncLinksMessage()
+{
+    for (auto& k : links)
+    {
+        const float vs = k->s->getValue();
+        if (vs != k->lastS.load (std::memory_order_relaxed))
+        {
+            k->lastS = vs; k->lastM = vs;
+            if (k->m->getValue() != vs) k->m->setValueNotifyingHost (vs);
+        }
+    }
+}
+
+void MasterMixProcessor::forceMasterToSubs()
+{
+    for (auto& k : links) { const float vm = k->m->getValue(); k->lastM = vm; k->lastS = vm; k->s->setValueNotifyingHost (vm); }
+    for (auto& v : lastPow) v = -1.0f;
+}
+
+void MasterMixProcessor::setSubParam (AudioProcessor& p, const String& id, float realValue)
+{
+    for (auto* q : p.getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+            if (rp->paramID == id) { rp->setValueNotifyingHost (rp->convertTo0to1 (realValue)); return; }
+}
+
+void MasterMixProcessor::applyPowers()
+{
+    const float want[5] = {
+        pv ("con_on") > 0.5f ? 1.0f : 0.0f,
+        pv ("eq_on") > 0.5f ? 1.0f : 0.0f,
+        (pv ("comp_on") > 0.5f && pv ("comp_type") < 0.5f) ? 1.0f : 0.0f,
+        pv ("mb_on") > 0.5f ? 1.0f : 0.0f,
+        pv ("lim_on") > 0.5f ? 1.0f : 0.0f };
+    AudioProcessor* procs[5] = { &console, &eq, &comp, &multi, &lim };
+    for (int i = 0; i < 5; ++i)
+        if (want[i] != lastPow[i])
+        {
+            lastPow[i] = want[i];
+            for (auto* q : procs[i]->getParameters())
+                if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+                    if (rp->paramID == "power") { rp->setValueNotifyingHost (want[i]); break; }
+        }
+}
+
+void MasterMixProcessor::setParam (const String& id, float realValue)
+{
+    if (auto* p = apvts.getParameter (id)) p->setValueNotifyingHost (p->convertTo0to1 (realValue));
+}
+
+//------------------------------------------------------------------ ordre des modules
+const char* MasterMixProcessor::moduleOnParam (int m)
+{
+    switch (m)
+    {
+        case mConsole: return "con_on";
+        case mEq:      return "eq_on";
+        case mComp:    return "comp_on";
+        case mMulti:   return "mb_on";
+        case mStereo:  return "st_on";
+        case mSat:     return "sat_on";
+        case mLimit:   return "lim_on";
+        default:       return nullptr;
+    }
+}
+
+bool MasterMixProcessor::moduleOn (int m) const
+{
+    if (auto* id = moduleOnParam (m)) return pv (id) > 0.5f;
+    return true;
+}
+
+String MasterMixProcessor::orderString() const
+{
+    StringArray s;
+    for (auto& o : order) s.add (String (o.load()));
+    return s.joinIntoString (",");
+}
+
+void MasterMixProcessor::setOrderFromString (const String& str)
+{
+    auto t = StringArray::fromTokens (str, ",", "");
+    std::array<int, kMovable> v {}; bool used[numModules] {};
+    int n = 0;
+    for (auto& e : t)
+    {
+        const int m = e.getIntValue();
+        if (m >= mConsole && m <= mSat && ! used[m] && n < kMovable) { v[(size_t) n++] = m; used[m] = true; }
+    }
+    for (int m = mConsole; m <= mSat && n < kMovable; ++m) if (! used[m]) v[(size_t) n++] = m;
+    for (int i = 0; i < kMovable; ++i) order[(size_t) i] = v[(size_t) i];
+}
+
+void MasterMixProcessor::moveModule (int from, int to)
+{
+    if (! isPositiveAndBelow (from, kMovable) || ! isPositiveAndBelow (to, kMovable) || from == to) return;
+    std::array<int, kMovable> v {};
+    for (int i = 0; i < kMovable; ++i) v[(size_t) i] = order[(size_t) i].load();
+    const int m = v[(size_t) from];
+    if (from < to) for (int i = from; i < to; ++i) v[(size_t) i] = v[(size_t) i + 1];
+    else           for (int i = from; i > to; --i) v[(size_t) i] = v[(size_t) i - 1];
+    v[(size_t) to] = m;
+    for (int i = 0; i < kMovable; ++i) order[(size_t) i] = v[(size_t) i];
+    presetDirty = true;
+}
+
+//==============================================================================
+void MasterMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    sr = sampleRate; maxBlock = jmax (16, samplesPerBlock);
+    currentRate = sr;
+    for (AudioProcessor* p : std::initializer_list<AudioProcessor*> { &console, &eq, &comp, &multi, &lim })
+    {
+        p->setRateAndBufferSizeDetails (sr, maxBlock);
+        p->prepareToPlay (sr, maxBlock);
+    }
+    input.prepare (sr);
+    tone.prepare (sr);
+    imager.prepare (sr);
+    vca.prepare (sr * 2.0);
+    varimu.prepare (sr * 2.0);
+    xfmr.prepare (sr * 2.0);
+    tape.prepare (sr * 2.0);
+    using OS = dsp::Oversampling<float>;
+    compOs = std::make_unique<OS> (2, 1, OS::filterHalfBandFIREquiripple, true, true);
+    satOs  = std::make_unique<OS> (2, 1, OS::filterHalfBandFIREquiripple, true, true);
+    compOs->initProcessing ((size_t) maxBlock); satOs->initProcessing ((size_t) maxBlock);
+    compLatency = (int) std::lround (compOs->getLatencyInSamples());
+    satLatency  = (int) std::lround (satOs->getLatencyInSamples());
+    loudOut.prepare (sr); loudIn.prepare (sr);
+    dry.setSize (2, 1 << 17); dry.clear(); dryPos = 0;
+    work.setSize (2, maxBlock);
+    corrLR = 0; corrLL = corrRR = 1e-9; msM = 1e-9; msS = 0;
+    histCount = 0;
+    for (auto& v : lastPow) v = -1.0f;
+    setLatencySamples (totalLatency());
+    latencyNow = getLatencySamples();
+}
+
+int MasterMixProcessor::totalLatency() const
+{
+    return console.getLatencySamples() + eq.getLatencySamples() + comp.getLatencySamples() + multi.getLatencySamples()
+         + lim.getLatencySamples() + compLatency + satLatency;
+}
+
+//==============================================================================
+void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
+{
+    ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    if (n == 0 || buffer.getNumChannels() < 2) return;
+    if (n > maxBlock)
+    {
+        for (int s0 = 0; s0 < n; s0 += maxBlock)
+        {
+            AudioBuffer<float> part (buffer.getArrayOfWritePointers(), 2, s0, jmin (maxBlock, n - s0));
+            MidiBuffer none;
+            processBlock (part, s0 == 0 ? midi : none);
+        }
+        return;
+    }
+
+    //-------------------------------------------------------------- MIDI : Learn + CC appris (file vers le thread de messages)
+    for (const auto meta : midi)
+    {
+        const auto m = meta.getMessage();
+        if (! m.isController()) continue;
+        const int cc = m.getControllerNumber(), v = m.getControllerValue();
+        const int lp = learnParam.load();
+        if (lp >= 0)
+        {
+            for (auto& x : ccMap) if (x.load() == lp) x = -1;
+            ccMap[cc] = lp; learnParam = -1; lastLearnedCc = cc;
+            ccMin[cc] = v; ccMax[cc] = v;
+        }
+        const int pi = ccMap[cc].load();
+        if (pi >= 0 && pi < kMaxParams)
+        {
+            ccMin[cc] = jmin (ccMin[cc].load(), v); ccMax[cc] = jmax (ccMax[cc].load(), v);
+            const int lo = ccMin[cc].load(), hi = ccMax[cc].load();
+            const float nv = hi - lo >= 8 ? jlimit (0.0f, 1.0f, (float) (v - lo) / (float) (hi - lo)) : v / 127.0f;
+            pendingValue[pi] = nv; pendingSet[pi] = true;
+            ++midiActivity;
+        }
+    }
+
+    syncLinksAudio();
+    applyPowers();
+    if (resetMeters.exchange (false)) { loudOut.reset(); loudIn.reset(); truePeakMax = 0.0f; }
+
+    float* L = buffer.getWritePointer (0);
+    float* R = buffer.getWritePointer (1);
+    const int dl = dry.getNumSamples();
+
+    //-------------------------------------------------------------- entrée : chemin sec, mesures d'entrée
+    float pkI[2] {};
+    for (int i = 0; i < n; ++i)
+    {
+        const int w = (dryPos + i) & (dl - 1);
+        dry.setSample (0, w, L[i]); dry.setSample (1, w, R[i]);
+        pkI[0] = jmax (pkI[0], std::abs (L[i])); pkI[1] = jmax (pkI[1], std::abs (R[i]));
+        loudIn.process (L[i], R[i]);
+    }
+    if (! analyzer.outputMode.load (std::memory_order_relaxed)) analyzer.push (L, R, n, 0.0f, 0.0f);
+    inPeak[0] = jmax (inPeak[0].load(), pkI[0]); inPeak[1] = jmax (inPeak[1].load(), pkI[1]);
+    input.process (L, R, n, pv ("in_gain"), pv ("in_invL") > 0.5f, pv ("in_invR") > 0.5f, pv ("in_bal") * 0.01);
+
+    //-------------------------------------------------------------- modules (ordre réglable)
+    for (int slot = 0; slot < kMovable; ++slot)
+    {
+        switch (order[(size_t) slot].load (std::memory_order_relaxed))
+        {
+            case mConsole: console.processBlock (buffer, noMidi); break;
+            case mEq:
+                eq.processBlock (buffer, noMidi);
+                if (pv ("eq_on") > 0.5f) tone.process (L, R, n, pv ("tone_tilt"), pv ("tone_air"));
+                break;
+            case mComp:
+            {
+                comp.processBlock (buffer, noMidi);
+                dsp::AudioBlock<float> blk (buffer.getArrayOfWritePointers(), 2, (size_t) n);
+                auto up = compOs->processSamplesUp (blk);
+                const int un = (int) up.getNumSamples();
+                float* uL = up.getChannelPointer (0); float* uR = up.getChannelPointer (1);
+                if (pv ("comp_on") > 0.5f)
+                {
+                    if (pv ("comp_type") > 0.5f)
+                    {
+                        varimu.process (uL, uR, un, pv ("vmu_thresh"), (int) pv ("vmu_attack"), (int) pv ("vmu_release"), pv ("vmu_limit") > 0.5f,
+                                        pv ("vmu_makeup"), 1.0, pv ("vca_sc") > 0.5f);
+                        muGr = (float) varimu.gr;
+                    }
+                    else muGr = 0.0f;
+                    if (pv ("vca_on") > 0.5f)
+                    {
+                        vca.process (uL, uR, un, pv ("vca_thresh"), (int) pv ("vca_ratio"), (int) pv ("vca_attack"), (int) pv ("vca_release"),
+                                     pv ("vca_makeup"), pv ("vca_mix") * 0.01, pv ("vca_sc") > 0.5f);
+                        vcaGr = (float) vca.gr;
+                    }
+                    else vcaGr = 0.0f;
+                    xfmr.process (uL, uR, un, (int) pv ("xfmr_type"), pv ("xfmr_drive") * 0.01);
+                }
+                else { vcaGr = 0.0f; muGr = 0.0f; }
+                compOs->processSamplesDown (blk);
+                break;
+            }
+            case mMulti: multi.processBlock (buffer, noMidi); break;
+            case mStereo:
+                if (pv ("st_on") > 0.5f) imager.process (L, R, n, pv ("st_width") * 0.01, pv ("st_mono"), (int) pv ("st_slope"));
+                break;
+            case mSat:
+            {
+                dsp::AudioBlock<float> blk (buffer.getArrayOfWritePointers(), 2, (size_t) n);
+                auto up = satOs->processSamplesUp (blk);
+                if (pv ("sat_on") > 0.5f)
+                    tape.process (up.getChannelPointer (0), up.getChannelPointer (1), (int) up.getNumSamples(), (int) pv ("tape_speed"),
+                                  pv ("tape_drive"), pv ("tape_mix") * 0.01);
+                satOs->processSamplesDown (blk);
+                break;
+            }
+            default: break;
+        }
+    }
+    lim.processBlock (buffer, noMidi);
+    if (analyzer.outputMode.load (std::memory_order_relaxed))
+        analyzer.push (L, R, n, lim.grNow.load(), comp.grDb.load() + muGr.load() + vcaGr.load());
+
+    //-------------------------------------------------------------- mesures de sortie
+    const int lat = latencyNow.load (std::memory_order_relaxed);
+    const double aC = mm::coefMs (300.0, sr);
+    float pkO[2] {};
+    for (int i = 0; i < n; ++i)
+    {
+        const double l = L[i], r = R[i];
+        loudOut.process (l, r);
+        pkO[0] = jmax (pkO[0], (float) std::abs (l)); pkO[1] = jmax (pkO[1], (float) std::abs (r));
+        corrLR += (l * r - corrLR) * aC; corrLL += (l * l - corrLL) * aC; corrRR += (r * r - corrRR) * aC;
+        const double m = 0.5 * (l + r), s = 0.5 * (l - r);
+        msM += (m * m - msM) * aC; msS += (s * s - msS) * aC;
+        if (++scopeDecim >= 2)
+        {
+            scopeDecim = 0;
+            int s1, z1, s2, z2;
+            scopeFifo.prepareToWrite (1, s1, z1, s2, z2);
+            if (z1 > 0) scopeData[(size_t) s1] = { (float) l, (float) r };
+            scopeFifo.finishedWrite (z1 + z2);
+        }
+    }
+    outPeak[0] = jmax (outPeak[0].load(), pkO[0]); outPeak[1] = jmax (outPeak[1].load(), pkO[1]);
+    corr = (float) (corrLR / std::sqrt (corrLL * corrRR + 1e-30));
+    sideRatio = (float) std::sqrt (msS / (msM + 1e-30));
+    momentary = (float) loudOut.momentary; shortTerm = (float) loudOut.shortTerm; truePeakMax = (float) loudOut.tpMax;
+
+    //-------------------------------------------------------------- historique (entrée, sortie, réductions de gain)
+    {
+        histIn = jmax (histIn, (float) mm::gainToDb (jmax (pkI[0], pkI[1])));
+        histOut = jmax (histOut, (float) mm::gainToDb (jmax (pkO[0], pkO[1])));
+        histCount += n;
+        const int step = jmax (1, (int) (sr / kHistRate));
+        while (histCount >= step)
+        {
+            histCount -= step;
+            HistPoint hp { histIn, histOut, comp.grDb.load() + muGr.load(), vcaGr.load(), multi.grDb.load(), lim.grNow.load() };
+            int s1, z1, s2, z2;
+            histFifo.prepareToWrite (1, s1, z1, s2, z2);
+            if (z1 > 0) histData[(size_t) s1] = hp;
+            histFifo.finishedWrite (z1 + z2);
+            histIn = histOut = -120.0f;
+        }
+    }
+
+    //-------------------------------------------------------------- écoute : bypass global, gain match, delta, référence, mono / side
+    const bool power = pv ("power") > 0.5f;
+    const bool match = pv ("mon_match") > 0.5f, delta = pv ("mon_delta") > 0.5f;
+    {
+        const double li = loudIn.shortTerm, lo = loudOut.shortTerm;
+        if (li > -60.0 && lo > -60.0) matchDb = (float) jlimit (-30.0, 30.0, li - lo);
+    }
+    const double matchT = (match || delta) ? mm::dbToGain (matchDb.load()) : 1.0;
+    const double aM = mm::coefMs (150.0, sr), aP = mm::coefMs (15.0, sr);
+    const double powT = power ? 1.0 : 0.0, delT = delta ? 1.0 : 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const int rd = (dryPos + i - lat + dl * 4) & (dl - 1);
+        const double dL = dry.getSample (0, rd), dR = dry.getSample (1, rd);
+        matchSm += (matchT - matchSm) * aM; powerSm += (powT - powerSm) * aP; deltaSm += (delT - deltaSm) * aP;
+        double l = L[i] * matchSm, r = R[i] * matchSm;
+        l += (l - dL - l) * deltaSm; r += (r - dR - r) * deltaSm;          // delta : différence avec l'original (à niveau égal)
+        L[i] = (float) (dL + (l - dL) * powerSm);
+        R[i] = (float) (dR + (r - dR) * powerSm);
+    }
+    dryPos = (dryPos + n) & (dl - 1);
+
+    // référence (remplace la sortie à l'écoute, niveau égal au master)
+    const bool refOn = pv ("mon_ref") > 0.5f;
+    {
+        const SpinLock::ScopedTryLockType tl (refLock);
+        const bool have = tl.isLocked() && refReady.load() && refBuf.getNumSamples() > 0;
+        const double target = refOn && have ? 1.0 : 0.0;
+        if (have || refSm > 0.0)
+        {
+            const double lo = loudOut.shortTerm, rl = refLufs.load();
+            const double g = (lo > -60.0 && rl > -60.0) ? mm::dbToGain (jlimit (-24.0, 24.0, lo - rl)) : 1.0;
+            const int rn = have ? refBuf.getNumSamples() : 0;
+            const double aR = mm::coefMs (30.0, sr);
+            for (int i = 0; i < n; ++i)
+            {
+                refSm += (target - refSm) * aR;
+                if (refSm < 1e-5 && target == 0.0) { refSm = 0.0; break; }
+                double rL = 0, rR = 0;
+                if (have) { rL = refBuf.getSample (0, refPos) * g; rR = refBuf.getSample (1, refPos) * g; if (++refPos >= rn) refPos = 0; }
+                L[i] = (float) (L[i] + (rL - L[i]) * refSm);
+                R[i] = (float) (R[i] + (rR - R[i]) * refSm);
+            }
+        }
+    }
+
+    const int listen = (int) pv ("mon_listen");
+    if (listen > 0)
+        for (int i = 0; i < n; ++i)
+        {
+            const float l = L[i], r = R[i];
+            float v = 0;
+            switch (listen) { case 1: v = 0.5f * (l + r); break; case 2: v = 0.5f * (l - r); break; case 3: v = l; break; default: v = r; break; }
+            L[i] = R[i] = v;
+        }
+}
+
+int MasterMixProcessor::pullHistory (HistPoint* dst, int maxN)
+{
+    int s1, z1, s2, z2;
+    histFifo.prepareToRead (maxN, s1, z1, s2, z2);
+    for (int i = 0; i < z1; ++i) dst[i] = histData[(size_t) (s1 + i)];
+    for (int i = 0; i < z2; ++i) dst[z1 + i] = histData[(size_t) (s2 + i)];
+    histFifo.finishedRead (z1 + z2);
+    return z1 + z2;
+}
+
+int MasterMixProcessor::pullScope (std::pair<float, float>* dst, int maxN)
+{
+    int s1, z1, s2, z2;
+    scopeFifo.prepareToRead (maxN, s1, z1, s2, z2);
+    for (int i = 0; i < z1; ++i) dst[i] = scopeData[(size_t) (s1 + i)];
+    for (int i = 0; i < z2; ++i) dst[z1 + i] = scopeData[(size_t) (s2 + i)];
+    scopeFifo.finishedRead (z1 + z2);
+    return z1 + z2;
+}
+
+//==============================================================================
+//  Thread de messages : liens, latence, file MIDI
+//==============================================================================
+void MasterMixProcessor::timerCallback()
+{
+    syncLinksMessage();
+    const int lat = totalLatency();
+    if (lat != getLatencySamples()) setLatencySamples (lat);
+    latencyNow = lat;
+    auto& params = getParameters();
+    for (int i = 0; i < kMaxParams && i < params.size(); ++i)
+        if (pendingSet[i].exchange (false))
+            params[i]->setValueNotifyingHost (pendingValue[i].load());
+}
+
+int MasterMixProcessor::paramIndexOf (const String& id) const
+{
+    auto& params = getParameters();
+    for (int i = 0; i < params.size(); ++i)
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (params[i])) if (rp->paramID == id) return i;
+    return -1;
+}
+
+int MasterMixProcessor::ccForParam (int pi) const
+{
+    for (int c = 0; c < 128; ++c) if (ccMap[c].load() == pi) return c;
+    return -1;
+}
+
+void MasterMixProcessor::clearMidiFor (int pi) { for (auto& x : ccMap) if (x.load() == pi) x = -1; }
+
+//==============================================================================
+//  Référence
+//==============================================================================
+bool MasterMixProcessor::loadReference (const File& f, String& error)
+{
+    AudioFormatManager fm; fm.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> rd (fm.createReaderFor (f));
+    if (rd == nullptr) { error = "Unsupported file"; return false; }
+    const double fsIn = rd->sampleRate;
+    const int64 maxIn = (int64) (fsIn * 600.0);
+    const int nIn = (int) jmin (rd->lengthInSamples, maxIn);
+    if (nIn < 1024) { error = "File too short"; return false; }
+    AudioBuffer<float> in (2, nIn);
+    rd->read (&in, 0, nIn, 0, true, true);
+    if (rd->numChannels == 1) in.copyFrom (1, 0, in, 0, 0, nIn);
+    const double fsOut = currentRate.load();
+    const int nOut = (int) ((double) nIn * fsOut / fsIn);
+    AudioBuffer<float> out (2, nOut);
+    for (int c = 0; c < 2; ++c)
+    {
+        LagrangeInterpolator li;
+        li.process (fsIn / fsOut, in.getReadPointer (c), out.getWritePointer (c), nOut);
+    }
+    // sonie intégrée de la référence
+    lmix::Loudness lu; lu.prepare (fsOut);
+    for (int i = 0; i < nOut; ++i) lu.process (out.getSample (0, i), out.getSample (1, i));
+    uint32_t h[lmix::Loudness::kBins];
+    lmix::Loudness::snapshot (lu.hist, h);
+    const double I = lmix::Loudness::integrated (h);
+    {
+        const SpinLock::ScopedLockType l (refLock);
+        refBuf = std::move (out); refPos = 0; refName = f.getFileNameWithoutExtension();
+        refLufs = (float) I; refReady = true;
+    }
+    return true;
+}
+
+void MasterMixProcessor::clearReference()
+{
+    const SpinLock::ScopedLockType l (refLock);
+    refReady = false; refBuf.setSize (2, 0); refName = {};
+    if (auto* p = apvts.getParameter ("mon_ref")) p->setValueNotifyingHost (0.0f);
+}
+
+//==============================================================================
+//  Analyse du mix
+//==============================================================================
+void MasterMixProcessor::startAnalysis (bool outputCheck)
+{
+    suggestions.clear();
+    analyzer.start (sr, outputCheck);
+}
+
+void MasterMixProcessor::finishAnalysis() { analyzer.finish(); }
+
+bool MasterMixProcessor::pollAnalysis()
+{
+    if (analyzer.state.load() != mm::MixAnalyzer::done) return false;
+    analyzer.state = mm::MixAnalyzer::idle;
+    const auto& r = analyzer.report;
+    if (r.isOutput) suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs);
+    else suggestions = mm::adviseMix (r, &targetLufs);
+    ++analysisGeneration;
+    return true;
+}
+
+void MasterMixProcessor::applySuggestion (int index)
+{
+    if (! isPositiveAndBelow (index, (int) suggestions.size())) return;
+    auto& sg = suggestions[(size_t) index];
+    if (sg.applied) return;
+    for (auto& c : sg.changes)
+    {
+        switch (c.kind)
+        {
+            case mm::Change::master: setParam (c.id, c.value); break;
+            case mm::Change::sub:
+            {
+                AudioProcessor* p = c.target == "comp" ? (AudioProcessor*) &comp : c.target == "multi" ? (AudioProcessor*) &multi
+                                  : c.target == "lim" ? (AudioProcessor*) &lim : (AudioProcessor*) &console;
+                setSubParam (*p, c.id, c.value);
+                break;
+            }
+            case mm::Change::eqBand:
+            {
+                // une bande déjà là au même endroit est réutilisée plutôt que doublée
+                int k = -1;
+                for (int b = 0; b < qmix::kNumBands; ++b)
+                {
+                    const auto v = eq.bandValues (b);
+                    if (v.used && v.type == c.type && std::abs (std::log2 (v.freq / c.freq)) < 0.35) { k = b; break; }
+                }
+                if (k < 0) k = eq.createBand (c.freq, c.gain, c.type);
+                if (k < 0) break;
+                eq.setBandParam (k, "freq", c.freq);
+                eq.setBandParam (k, "gain", c.gain);
+                eq.setBandParam (k, "q", c.q);
+                eq.setBandParam (k, "place", (float) c.place);
+                eq.setBandParam (k, "slope", (float) c.slope);
+                eq.setBandParam (k, "dyn", c.dyn ? 1.0f : 0.0f);
+                if (c.dyn) { eq.setBandParam (k, "thresh", c.thresh); eq.setBandParam (k, "range", c.range); }
+                setParam ("eq_on", 1.0f);
+                break;
+            }
+        }
+    }
+    if (sg.module >= 0) selectedModule = sg.module;
+    sg.applied = true;
+    presetDirty = true;
+}
+
+void MasterMixProcessor::applyAll()
+{
+    const int keep = selectedModule.load();
+    for (int i = 0; i < (int) suggestions.size(); ++i) if (! suggestions[(size_t) i].title.startsWith (String::fromUTF8 ("Résonance"))) applySuggestion (i);   // les résonances restent à valider à l'oreille
+    selectedModule = keep;
+}
+
+//==============================================================================
+//  Presets
+//==============================================================================
+const std::vector<MasterMixProcessor::FactoryPreset>& MasterMixProcessor::factoryPresets()
+{
+    static const std::vector<FactoryPreset> p = {
+        { "Neutre", {}, {}, qmix::linearPhase },
+    };
+    return p;
+}
+
+int MasterMixProcessor::getNumPrograms() { return (int) factoryPresets().size(); }
+void MasterMixProcessor::setCurrentProgram (int index) { if (isPositiveAndBelow (index, getNumPrograms())) loadFactoryPreset (index); }
+const String MasterMixProcessor::getProgramName (int index)
+{
+    return isPositiveAndBelow (index, getNumPrograms()) ? String (CharPointer_UTF8 (factoryPresets()[(size_t) index].name)) : String();
+}
+
+void MasterMixProcessor::loadFactoryPreset (int index)
+{
+    const auto& fp = factoryPresets()[(size_t) jlimit (0, getNumPrograms() - 1, index)];
+    // moteurs : retour aux réglages d'usine
+    for (AudioProcessor* p : std::initializer_list<AudioProcessor*> { &console, &eq, &comp, &multi, &lim })
+        for (auto* q : p->getParameters())
+            if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+                rp->setValueNotifyingHost (rp->getDefaultValue());
+    setSubParam (multi, "multi", 1.0f);
+    setSubParam (console, "autogain", 1.0f);
+    // MasterMix
+    for (auto* q : getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+        {
+            const auto id = rp->paramID;
+            if (id == "power" || id.startsWith ("mon_")) continue;
+            rp->setValueNotifyingHost (rp->getDefaultValue());
+        }
+    for (auto& v : fp.values) setParam (v.first, v.second);
+    forceMasterToSubs();
+    // EQ
+    eq.phaseMode = fp.eqMode;
+    for (int b = 0; b < qmix::kNumBands; ++b) if (eq.bandValues (b).used) eq.deleteBand (b);
+    for (auto& b : fp.bands)
+    {
+        const int k = eq.createBand (b.freq, b.gain, b.type);
+        if (k < 0) continue;
+        eq.setBandParam (k, "q", b.q);
+        eq.setBandParam (k, "place", (float) b.place);
+        eq.setBandParam (k, "slope", (float) b.slope);
+    }
+    if (fp.multi) setParam ("mb_on", 1.0f);
+    currentPreset = index;
+    presetName = String (CharPointer_UTF8 (fp.name));
+    presetDirty = false;
+    resetMeters = true;
+}
+
+//==============================================================================
+//  État
+//==============================================================================
+static String subState (AudioProcessor& p) { MemoryBlock mb; p.getStateInformation (mb); return mb.toBase64Encoding(); }
+static void subRestore (AudioProcessor& p, const String& s) { MemoryBlock mb; if (s.isNotEmpty() && mb.fromBase64Encoding (s)) p.setStateInformation (mb.getData(), (int) mb.getSize()); }
+
+ValueTree MasterMixProcessor::saveFullTree() const
+{
+    ValueTree t ("MASTERMIXSTATE");
+    t.appendChild (const_cast<AudioProcessorValueTreeState&> (apvts).copyState(), nullptr);
+    t.setProperty ("order", orderString(), nullptr);
+    t.setProperty ("eqMode", eq.phaseMode.load(), nullptr);
+    t.setProperty ("eqQuality", eq.lpQuality.load(), nullptr);
+    t.setProperty ("eqFlavour", eq.analogFlavour.load(), nullptr);
+    auto* self = const_cast<MasterMixProcessor*> (this);
+    t.setProperty ("console", subState (self->console), nullptr);
+    t.setProperty ("eq", subState (self->eq), nullptr);
+    t.setProperty ("comp", subState (self->comp), nullptr);
+    t.setProperty ("multi", subState (self->multi), nullptr);
+    t.setProperty ("lim", subState (self->lim), nullptr);
+    t.setProperty ("preset", currentPreset.load(), nullptr);
+    t.setProperty ("presetName", presetName, nullptr);
+    t.setProperty ("presetDirty", presetDirty.load(), nullptr);
+    return t;
+}
+
+void MasterMixProcessor::loadFullTree (const ValueTree& t, bool)
+{
+    subRestore (console, t.getProperty ("console").toString());
+    subRestore (eq, t.getProperty ("eq").toString());
+    subRestore (comp, t.getProperty ("comp").toString());
+    subRestore (multi, t.getProperty ("multi").toString());
+    subRestore (lim, t.getProperty ("lim").toString());
+    setSubParam (multi, "multi", 1.0f);
+    eq.phaseMode = (int) t.getProperty ("eqMode", (int) qmix::linearPhase);
+    eq.lpQuality = (int) t.getProperty ("eqQuality", 1);
+    eq.analogFlavour = (int) t.getProperty ("eqFlavour", 0);
+    auto st = t.getChildWithName (apvts.state.getType());
+    if (st.isValid())
+    {
+        const bool pw = pv ("power") > 0.5f;
+        apvts.replaceState (st);
+        setParam ("power", pw ? 1.0f : 0.0f);
+    }
+    setOrderFromString (t.getProperty ("order").toString());
+    currentPreset = (int) t.getProperty ("preset", 0);
+    presetName = t.getProperty ("presetName", "Neutre").toString();
+    presetDirty = (bool) t.getProperty ("presetDirty", false);
+    forceMasterToSubs();
+}
+
+void MasterMixProcessor::switchAB (int slot)
+{
+    slot = jlimit (0, 1, slot);
+    const int cur = abSlot.load();
+    if (slot == cur) return;
+    abState[cur] = saveFullTree();
+    if (abState[slot].isValid()) loadFullTree (abState[slot], false);
+    abSlot = slot;
+}
+
+void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
+{
+    ValueTree t ("MASTERMIX");
+    t.appendChild (saveFullTree(), nullptr);
+    const int other = 1 - abSlot.load();
+    if (abState[other].isValid()) { ValueTree ab ("AB"); ab.appendChild (abState[other].createCopy(), nullptr); t.appendChild (ab, nullptr); }
+    t.setProperty ("abSlot", abSlot.load(), nullptr);
+    t.setProperty ("uiSize", uiSizeIdx.load(), nullptr);
+    t.setProperty ("glow", glowIdx.load(), nullptr);
+    t.setProperty ("target", targetIdx.load(), nullptr);
+    t.setProperty ("selected", selectedModule.load(), nullptr);
+    StringArray mm;
+    auto& params = getParameters();
+    for (int c = 0; c < 128; ++c)
+    {
+        const int pi = ccMap[c].load();
+        if (pi >= 0 && pi < params.size())
+            if (auto* rp = dynamic_cast<RangedAudioParameter*> (params[pi])) mm.add (String (c) + "=" + rp->paramID);
+    }
+    t.setProperty ("midiMap", mm.joinIntoString (";"), nullptr);
+    if (auto xml = t.createXml()) copyXmlToBinary (*xml, dest);
+}
+
+void MasterMixProcessor::setStateInformation (const void* data, int size)
+{
+    auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr) return;
+    auto t = ValueTree::fromXml (*xml);
+    if (! t.hasType ("MASTERMIX")) return;
+    loadFullTree (t.getChildWithName ("MASTERMIXSTATE"), true);
+    abSlot = jlimit (0, 1, (int) t.getProperty ("abSlot", 0));
+    abState[0] = {}; abState[1] = {};
+    auto ab = t.getChildWithName ("AB");
+    if (ab.isValid())
+    {
+        auto o = ab.getChildWithName ("MASTERMIXSTATE");
+        if (o.isValid()) abState[1 - abSlot.load()] = o.createCopy();
+    }
+    uiSizeIdx = (int) t.getProperty ("uiSize", -1);
+    glowIdx = jlimit (0, 3, (int) t.getProperty ("glow", 2));
+    targetIdx = (int) t.getProperty ("target", 0);
+    selectedModule = jlimit (0, (int) numModules - 1, (int) t.getProperty ("selected", (int) mEq));
+    for (auto& x : ccMap) x = -1;
+    for (auto& e : StringArray::fromTokens (t.getProperty ("midiMap").toString(), ";", ""))
+    {
+        const int c = e.upToFirstOccurrenceOf ("=", false, false).getIntValue();
+        const int pi = paramIndexOf (e.fromFirstOccurrenceOf ("=", false, false));
+        if (isPositiveAndBelow (c, 128) && pi >= 0) ccMap[c] = pi;
+    }
+}
+
+//==============================================================================
+AudioProcessorEditor* MasterMixProcessor::createEditor() { return new MasterMixEditor (*this); }
+AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MasterMixProcessor(); }
