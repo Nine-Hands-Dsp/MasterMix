@@ -98,6 +98,7 @@ namespace MmUi
         static constexpr int kTiles = 10;                 // ANALYSE, IN, 6 modules mobiles, LIMIT, OUT
         int moduleAt (int tile) const;                     // -1 = analyse
         Rectangle<float> tileRect (int tile) const;
+        int lastSolo = -1000;
     private:
         MasterMixEditor& ed;
         int dragFrom = -1, dragOver = -1; bool dragging = false;
@@ -176,6 +177,8 @@ public:
     float glow() const { return 0.25f * (float) (juce::jlimit (0, 3, proc.glowIdx.load()) + 1); }
 
     void showStatus (const juce::String& s);
+    void loadReferenceFile() { loadReference(); }
+    juce::String moduleName (int m) const;
     void showMainMenu();
     void showParamMidiMenu (juce::RangedAudioParameter* p, const juce::String& title);
     void showChoiceMenu (juce::RangedAudioParameter* p, const juce::String& title, juce::Colour c);

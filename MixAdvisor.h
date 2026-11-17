@@ -38,6 +38,7 @@ namespace mm
         std::vector<Change> changes;
         bool applied = false;
         int module = -1;                  // module à afficher après application
+        int origin = 0;                   // 0 analyse, 1 comparaison à la référence, 2 album
         // plan de volume : gain total entrée -> sortie du limiteur trouvé par simulation. Le gain du limiteur
         // est calculé au moment d'appliquer, d'après la sonie que la chaîne réglée à cet instant ajoute ou retire.
         double planGain = std::numeric_limits<double>::quiet_NaN();

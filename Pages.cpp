@@ -407,6 +407,7 @@ public:
         if (qmix::hasSlope (v.type)) m.addSubMenu ("Slope", slope);
         if (qmix::canBeDynamic (v.type)) m.addItem (400, "Dynamic band", true, v.dyn);
         m.addItem (401, "Enable band", true, v.on);
+        m.addItem (403, String::fromUTF8 ("Écouter cette bande seule (") + qmix::placementName (v.place) + ")", true, ed.proc.soloBand.load() == b);
         m.addSeparator();
         m.addItem (402, "Delete band");
         m.showMenuAsync (ed.menuAt(), [this, b] (int r)
@@ -417,7 +418,14 @@ public:
             else if (r >= 300 && r < 300 + qmix::kNumSlopes) q.setBandParam (b, "slope", (float) (r - 300));
             else if (r == 400) q.setBandParam (b, "dyn", q.bandValues (b).dyn ? 0.0f : 1.0f);
             else if (r == 401) q.setBandParam (b, "on", q.bandValues (b).on ? 0.0f : 1.0f);
-            else if (r == 402) { q.deleteBand (b); ed.proc.selectedBand = -1; }
+            else if (r == 402) { q.deleteBand (b); ed.proc.selectedBand = -1; if (ed.proc.soloBand.load() == b) ed.proc.soloBand = -1; }
+            else if (r == 403)
+            {
+                const bool on = ed.proc.soloBand.load() != b;
+                ed.proc.soloBand = on ? b : -1;
+                ed.showStatus (on ? String::fromUTF8 ("BANDE ") + String (b + 1) + String::fromUTF8 (" SEULE") : String::fromUTF8 ("ÉCOUTE NORMALE"));
+                return;
+            }
             ed.proc.presetDirty = true;
         });
     }
@@ -447,6 +455,139 @@ public:
                        [this] { toggleCapture (true); });
         bAll = chip ("Tout appliquer", { 650, 6, 92, 17 }, [] { return false; }, [this] { ed.proc.applyAll(); ed.showStatus (String::fromUTF8 ("SUGGESTIONS APPLIQUÉES")); repaint(); });
         bAnalyse->fontSize = bCheck->fontSize = bAll->fontSize = 8.0f;
+        // outils de séance : annulation, comparaison à la référence, album, rapport
+        bUndo = chip ("Annuler", { 168, 6, 54, 17 }, [] { return false; }, [this] { doUndo(); });
+        bRef = chip (String::fromUTF8 ("Référence"), { 226, 6, 66, 17 }, [this] { return ed.proc.uiRefOverlay.load(); }, [this] { referenceMenu(); });
+        bAlbum = chip ("Album", { 296, 6, 66, 17 }, [this] { return ed.proc.uiAlbum.load(); }, [this] { albumMenu(); });
+        bReport = chip ("Rapport", { 366, 6, 72, 17 }, [] { return false; }, [this] { exportReport(); });
+        for (auto* c : { bUndo, bRef, bAlbum, bReport }) c->fontSize = 8.0f;
+        bRef->textFn = [this] { const float pr = ed.proc.refProgress.load(); return ed.proc.hasReference() && ! ed.proc.refAnalysed.load() && pr >= 0.0f && pr < 1.0f
+                                    ? String::fromUTF8 ("Réf. ") + String ((int) (pr * 100)) + " %" : String::fromUTF8 ("Référence ▾"); };
+        bAlbum->textFn = [] { return String::fromUTF8 ("Album ▾"); };
+        bUndo->textFn = [this] { return ed.proc.history.empty() ? String ("Annuler") : String::fromUTF8 ("Annuler ↶"); };
+    }
+
+    //---------------------------------------------------------------- annulation
+    void doUndo()
+    {
+        const auto l = ed.proc.undoLabel();
+        if (ed.proc.undo()) ed.showStatus (String::fromUTF8 ("ANNULÉ : ") + l.toUpperCase());
+        else ed.showStatus (String::fromUTF8 ("RIEN À ANNULER"));
+        repaint();
+    }
+
+    // place des suggestions venues de la référence ou de l'album en tête de liste (en remplaçant les précédentes)
+    void putFirst (std::vector<mm::Suggestion> v, int origin)
+    {
+        auto& sg = ed.proc.suggestions;
+        sg.erase (std::remove_if (sg.begin(), sg.end(), [origin] (const mm::Suggestion& x) { return x.origin == origin; }), sg.end());
+        sg.insert (sg.begin(), v.begin(), v.end());
+        scroll = 0; repaint();
+    }
+
+    //---------------------------------------------------------------- référence comparée
+    void referenceMenu()
+    {
+        PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
+        const bool have = ed.proc.hasReference(), an = ed.proc.refAnalysed.load();
+        m.addItem (1, String::fromUTF8 ("Charger une référence…"));
+        m.addItem (2, String::fromUTF8 ("Superposer la référence au spectre"), an, ed.proc.uiRefOverlay && an);
+        m.addItem (3, String::fromUTF8 ("Rapprocher le master de la référence"), an && (ed.proc.outputReport.valid || ed.proc.analyzer.inputReport.valid));
+        m.addSeparator();
+        m.addItem (4, String::fromUTF8 ("Retirer la référence"), have);
+        if (have && ! an) m.addItem (5, ed.proc.refProgress.load() < 0.0f ? String::fromUTF8 ("Référence trop courte pour être analysée (10 s minimum)") : String::fromUTF8 ("Analyse de la référence en cours…"), false, false);
+        m.showMenuAsync (ed.menuAt(), [this] (int r)
+        {
+            if (r == 1) { ed.proc.uiRefOverlay = true; ed.loadReferenceFile(); }
+            else if (r == 2) ed.proc.uiRefOverlay = ! ed.proc.uiRefOverlay.load();
+            else if (r == 3)
+            {
+                putFirst (ed.proc.referenceAdvice(), 1);
+                ed.showStatus (String::fromUTF8 ("COMPARAISON À LA RÉFÉRENCE"));
+            }
+            else if (r == 4) { ed.proc.clearReference(); ed.proc.uiRefOverlay = false; }
+            repaint();
+        });
+    }
+
+    //---------------------------------------------------------------- album
+    void albumMenu()
+    {
+        PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
+        m.addItem (1, String::fromUTF8 ("Afficher l'album « ") + ed.proc.albumName + String::fromUTF8 (" »"), true, ed.proc.uiAlbum);
+        m.addItem (2, String::fromUTF8 ("Ajouter ce titre (dernier contrôle du master)"), ed.proc.outputReport.valid);
+        m.addItem (3, String::fromUTF8 ("Aligner ce titre sur l'album"));
+        m.addSeparator();
+        PopupMenu other;
+        int id = 100;
+        albums.clear();
+        for (auto& f : MasterMixProcessor::albumFolder().findChildFiles (File::findFiles, false, "*.json"))
+        {
+            albums.add (f.getFileNameWithoutExtension());
+            other.addItem (id++, f.getFileNameWithoutExtension(), true, f.getFileNameWithoutExtension() == File::createLegalFileName (ed.proc.albumName));
+        }
+        if (albums.isEmpty()) other.addItem (99, String::fromUTF8 ("Aucun album enregistré"), false, false);
+        m.addSubMenu (String::fromUTF8 ("Changer d'album"), other);
+        m.addItem (4, String::fromUTF8 ("Nouvel album…"));
+        m.addItem (5, String::fromUTF8 ("Retirer ce titre de l'album"));
+        m.addItem (6, String::fromUTF8 ("Ouvrir le dossier des albums"));
+        m.showMenuAsync (ed.menuAt(), [this] (int r)
+        {
+            if (r == 1) ed.proc.uiAlbum = ! ed.proc.uiAlbum.load();
+            else if (r == 2)
+            {
+                String why;
+                if (ed.proc.addToAlbum (why)) { ed.proc.uiAlbum = true; ed.showStatus (String::fromUTF8 ("AJOUTÉ À L'ALBUM : ") + why.toUpperCase()); }
+                else ed.showStatus (why.toUpperCase());
+            }
+            else if (r == 3) { ed.proc.uiAlbum = true; putFirst (ed.proc.albumAdvice (ed.proc.readAlbum()), 2); ed.showStatus (String::fromUTF8 ("ALIGNEMENT SUR L'ALBUM")); }
+            else if (r == 4) newAlbum();
+            else if (r == 5) removeFromAlbum();
+            else if (r == 6) { MasterMixProcessor::albumFolder().createDirectory(); MasterMixProcessor::albumFolder().startAsProcess(); }
+            else if (r >= 100 && r - 100 < albums.size()) { ed.proc.albumName = albums[r - 100]; ed.proc.uiAlbum = true; ed.showStatus (String::fromUTF8 ("ALBUM : ") + ed.proc.albumName.toUpperCase()); }
+            repaint();
+        });
+    }
+
+    void newAlbum()
+    {
+        auto* w = new AlertWindow (String::fromUTF8 ("Nouvel album"), String::fromUTF8 ("Nom de l'album (chaque titre de l'album, dans son propre MasterMix, choisit ce même nom) :"), MessageBoxIconType::NoIcon);
+        w->addTextEditor ("name", String(), String());
+        w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Annuler", 0, KeyPress (KeyPress::escapeKey));
+        SafePointer<AnalysisPage> safe (this);
+        w->enterModalState (true, ModalCallbackFunction::create ([safe, w] (int r)
+        {
+            if (safe == nullptr || r != 1) return;
+            const auto n = w->getTextEditorContents ("name").trim();
+            if (n.isEmpty()) return;
+            safe->ed.proc.albumName = n;
+            safe->ed.proc.uiAlbum = true;
+            safe->ed.showStatus (String::fromUTF8 ("ALBUM : ") + n.toUpperCase());
+            safe->repaint();
+        }), true);
+    }
+
+    void removeFromAlbum()
+    {
+        auto f = ed.proc.albumFile();
+        auto v = JSON::parse (f);
+        if (auto* arr = v["tracks"].getArray())
+        {
+            for (int i = arr->size(); --i >= 0;) if ((*arr)[i]["id"].toString() == ed.proc.trackId) arr->remove (i);
+            f.replaceWithText (JSON::toString (v));
+            ed.showStatus (String::fromUTF8 ("TITRE RETIRÉ DE L'ALBUM"));
+        }
+    }
+
+    //---------------------------------------------------------------- rapport
+    void exportReport()
+    {
+        String err;
+        const auto f = ed.proc.exportReport (err);
+        if (f == File()) { ed.showStatus (err.toUpperCase()); return; }
+        ed.showStatus (String::fromUTF8 ("RAPPORT : ") + f.getFileName().toUpperCase());
+        f.startAsProcess();
     }
 
     void toggleCapture (bool output)
@@ -496,8 +637,10 @@ public:
         g.saveState(); g.reduceClipRegion (sp.reduced (1.0f).toNearestInt());
         auto xOf = [&] (double f) { return sp.getX() + (float) (std::log10 (f / 20.0) / 3.0) * sp.getWidth(); };
         g.setFont (ed.font (0, 6.6f * k));
+        const bool albumView = ed.proc.uiAlbum.load() && st != mm::MixAnalyzer::capturing && st != mm::MixAnalyzer::computing;
         for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
         {
+            if (albumView) break;
             g.setColour (col::grid); g.fillRect (Rectangle<float> (xOf (f), sp.getY(), 1.0f, sp.getHeight()));
             g.setColour (col::label); g.drawText (f >= 1000 ? String ((int) (f / 1000)) + "k" : String ((int) f), Rectangle<float> (xOf (f) + 2 * k, sp.getBottom() - 10 * k, 24 * k, 9 * k), Justification::centredLeft, false);
         }
@@ -515,6 +658,7 @@ public:
             g.setColour (col::track); g.fillRoundedRectangle (bar, 2 * k);
             g.setColour (col::accent); g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * v), 2 * k);
         }
+        else if (albumView) paintAlbum (g, sp, k);
         else if (r.valid)
         {
             float lo = 0;
@@ -548,6 +692,24 @@ public:
                 if (b == 0) { p.startNewSubPath (x, yOf (r.ltas[0])); t.startNewSubPath (x, yOf (r.trend[0])); sd.startNewSubPath (x, yOf (r.sideLtas[0])); }
                 else { p.lineTo (x, yOf (r.ltas[(size_t) b])); t.lineTo (x, yOf (r.trend[(size_t) b])); sd.lineTo (x, yOf (jmax (floorDb, r.sideLtas[(size_t) b]))); }
             }
+            // référence superposée, calée sur le même niveau moyen entre 200 Hz et 8 kHz
+            const bool refOn = ed.proc.uiRefOverlay && ed.proc.refAnalysed.load();
+            if (refOn)
+            {
+                const auto& rr = ed.proc.refReport;
+                double a = 0, bsum = 0; int c = 0;
+                for (int b = 0; b < mm::MixReport::kBands; ++b) { const double f = mm::MixReport::bandHz (b); if (f < 200 || f > 8000) continue; a += r.ltas[(size_t) b]; bsum += rr.ltas[(size_t) b]; ++c; }
+                const float off = c ? (float) ((a - bsum) / c) : 0.0f;
+                Path rp;
+                for (int b = 0; b < mm::MixReport::kBands; ++b)
+                {
+                    const double f = mm::MixReport::bandHz (b);
+                    if (f > 20000) break;
+                    const float yv = yOf (jmax (floorDb, rr.ltas[(size_t) b] + off));
+                    if (b == 0) rp.startNewSubPath (xOf (f), yv); else rp.lineTo (xOf (f), yv);
+                }
+                g.setColour (col::amber.withAlpha (0.85f)); g.strokePath (rp, PathStrokeType (1.6f * k, PathStrokeType::curved, PathStrokeType::rounded));
+            }
             g.setColour (col::green.withAlpha (0.55f)); g.strokePath (sd, PathStrokeType (1.0f * k));
             g.setColour (col::accent.withAlpha (0.9f)); g.fillPath (dashed (t, 5 * k, 4 * k, 1.3f * k));
             g.setColour (col::marker); g.strokePath (p, PathStrokeType (2.0f * k, PathStrokeType::curved, PathStrokeType::rounded));
@@ -555,6 +717,7 @@ public:
             g.setColour (col::marker); g.drawText (String::fromUTF8 ("SPECTRE MOYEN"), Rectangle<float> (sp.getX() + 8 * k, sp.getBottom() - 22 * k, 80 * k, 9 * k), Justification::centredLeft, false);
             g.setColour (col::accent); g.drawText (String::fromUTF8 ("TENDANCE  ") + String (r.slope, 1) + " dB/OCT", Rectangle<float> (sp.getX() + 84 * k, sp.getBottom() - 22 * k, 110 * k, 9 * k), Justification::centredLeft, false);
             g.setColour (col::green); g.drawText ("SIDE", Rectangle<float> (sp.getX() + 196 * k, sp.getBottom() - 22 * k, 40 * k, 9 * k), Justification::centredLeft, false);
+            if (refOn) { g.setColour (col::amber); g.drawText (String::fromUTF8 ("RÉFÉRENCE  ") + ed.proc.referenceName().toUpperCase(), Rectangle<float> (sp.getX() + 228 * k, sp.getBottom() - 22 * k, 196 * k, 9 * k), Justification::centredLeft, true); }
         }
         else
         {
@@ -582,7 +745,14 @@ public:
             g.setFont (ed.font (2, 6.0f * k).withExtraKerningFactor (0.18f)); g.setColour (col::dim);
             g.drawText (String::fromUTF8 (ms[i].n), c.withHeight (10 * k), Justification::centredLeft, false);
             g.setFont (ed.font (3, 10.5f * k)); g.setColour (col::text);
-            g.drawText (ms[i].v, c.withTrimmedTop (13 * k).withHeight (14 * k), Justification::centredLeft, false);
+            g.drawText (ms[i].v, c.withTrimmedTop (12 * k).withHeight (13 * k), Justification::centredLeft, false);
+            if (ed.proc.uiRefOverlay && ed.proc.refAnalysed.load())
+            {
+                const auto& rr = ed.proc.refReport;
+                const String rv = i == 0 ? String (rr.integrated, 1) : i == 1 ? String (rr.plr, 1) : i == 2 ? String (rr.lra, 1) : i == 3 ? String (rr.tp, 1) : i == 4 ? dbStr (rr.transient) : String (rr.lowCorr, 2);
+                g.setFont (ed.font (3, 6.6f * k)); g.setColour (col::amber);
+                g.drawText (String::fromUTF8 ("réf. ") + rv, c.withTrimmedTop (25 * k).withHeight (9 * k), Justification::centredLeft, false);
+            }
         }
         // suggestions
         const auto la = listArea();
@@ -639,8 +809,55 @@ public:
     }
 
 private:
-    Chip* bAnalyse = nullptr, *bCheck = nullptr, *bAll = nullptr;
+    Chip* bAnalyse = nullptr, *bCheck = nullptr, *bAll = nullptr, *bUndo = nullptr, *bRef = nullptr, *bAlbum = nullptr, *bReport = nullptr;
     int scroll = 0;
+    StringArray albums;
+    double lastAlbumRead = 0; std::vector<MasterMixProcessor::AlbumTrack> albumCache;
+
+    void paintAlbum (Graphics& g, Rectangle<float> sp, float k)
+    {
+        const double now = Time::getMillisecondCounterHiRes() * 0.001;
+        if (now - lastAlbumRead > 1.5) { albumCache = ed.proc.readAlbum(); lastAlbumRead = now; }     // les autres instances écrivent dans le même fichier
+        g.setFont (ed.font (2, 7.0f * k).withExtraKerningFactor (0.15f));
+        g.setColour (col::accent);
+        g.drawText (String::fromUTF8 ("ALBUM  « ") + ed.proc.albumName.toUpperCase() + String::fromUTF8 (" »  ·  ") + String ((int) albumCache.size()) + " TITRE" + (albumCache.size() > 1 ? "S" : ""),
+                    Rectangle<float> (sp.getX() + 10 * k, sp.getY() + 6 * k, sp.getWidth() - 20 * k, 11 * k), Justification::centredLeft, false);
+        if (albumCache.empty())
+        {
+            g.setColour (col::dim); g.setFont (ed.font (0, 8.2f * k));
+            g.drawFittedText (String::fromUTF8 ("Pour chaque titre de l'album, dans son propre MasterMix :\n1. réglez le master, puis « Contrôler le master » ;\n2. Album ▾ > « Ajouter ce titre ».\nPuis « Aligner ce titre sur l'album » sur chacun : sonie et couleur se rapprochent de celles des autres titres."),
+                              sp.reduced (24 * k, 30 * k).toNearestInt(), Justification::topLeft, 6);
+            return;
+        }
+        std::vector<double> l; for (auto& t : albumCache) l.push_back (t.lufs);
+        std::sort (l.begin(), l.end());
+        const double med = l[l.size() / 2];
+        static const char* hd[6] = { "TITRE", "SONIE", "ÉCART", "PLR", "PENTE", "GRAVE / AIR" };
+        const float cx[6] = { 10, 168, 220, 268, 314, 366 };
+        const float rh = 14.0f * k;
+        float y = sp.getY() + 22 * k;
+        g.setFont (ed.font (2, 5.8f * k).withExtraKerningFactor (0.15f)); g.setColour (col::dim);
+        for (int c = 0; c < 6; ++c) g.drawText (String::fromUTF8 (hd[c]), Rectangle<float> (sp.getX() + cx[c] * k, y, 60 * k, 9 * k), Justification::centredLeft, false);
+        y += 11 * k;
+        for (size_t i = 0; i < albumCache.size() && y + rh < sp.getBottom() - 4 * k; ++i)
+        {
+            const auto& t = albumCache[i];
+            const bool me = t.id == ed.proc.trackId;
+            if (me) { g.setColour (col::accent.withAlpha (0.14f)); g.fillRoundedRectangle (Rectangle<float> (sp.getX() + 4 * k, y, sp.getWidth() - 8 * k, rh), 3 * k); }
+            g.setFont (ed.font (me ? 2 : 1, 7.6f * k)); g.setColour (me ? col::text : col::dim.brighter (0.3f));
+            g.drawText (t.name, Rectangle<float> (sp.getX() + cx[0] * k, y, 154 * k, rh), Justification::centredLeft, true);
+            g.setFont (ed.font (3, 7.6f * k));
+            const double d = t.lufs - med;
+            g.drawText (String (t.lufs, 1), Rectangle<float> (sp.getX() + cx[1] * k, y, 48 * k, rh), Justification::centredLeft, false);
+            g.setColour (std::abs (d) > 1.0 ? col::amber : col::green);
+            g.drawText ((d >= 0 ? "+" : "") + String (d, 1), Rectangle<float> (sp.getX() + cx[2] * k, y, 44 * k, rh), Justification::centredLeft, false);
+            g.setColour (me ? col::text : col::dim.brighter (0.3f));
+            g.drawText (String (t.plr, 1), Rectangle<float> (sp.getX() + cx[3] * k, y, 44 * k, rh), Justification::centredLeft, false);
+            g.drawText (String (t.slope, 1), Rectangle<float> (sp.getX() + cx[4] * k, y, 48 * k, rh), Justification::centredLeft, false);
+            g.drawText (dbStr (t.zones[1]) + " / " + dbStr (t.zones[6]), Rectangle<float> (sp.getX() + cx[5] * k, y, 64 * k, rh), Justification::centredLeft, false);
+            y += rh + 1 * k;
+        }
+    }
 };
 
 //==============================================================================

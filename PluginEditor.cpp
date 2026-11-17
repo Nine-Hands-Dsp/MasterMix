@@ -273,6 +273,7 @@ void ChainStrip::paint (Graphics& g)
         const bool isSel = (m < 0 && sel == MasterMixEditor::kAnalysis) || (m >= 0 && sel == m);
         const Colour c = m < 0 ? col::accent : col::forModule (m);
         const bool on = m < 0 ? true : ed.proc.moduleOn (m);
+        const bool soloOff = m >= 0 && MasterMixProcessor::moduleOnParam (m) != nullptr && on && ! ed.proc.moduleActive (m);   // coupé par l'écoute solo
         // flèche entre les tuiles
         if (t > 0)
         {
@@ -299,13 +300,18 @@ void ChainStrip::paint (Graphics& g)
         }
         g.setColour (isSel ? c : col::panelBorder);
         g.drawRoundedRectangle (r.reduced (0.5f), 6.0f * s, 1.0f);
-        const float alpha = on ? 1.0f : 0.45f;
+        const float alpha = on && ! soloOff ? 1.0f : 0.45f;
         auto in = r.reduced (8.0f * s, 6.0f * s);
         g.setFont (ed.font (2, 7.0f * s).withExtraKerningFactor (0.2f));
         g.setColour (c.withMultipliedAlpha (alpha));
         static const char* tags[MasterMixProcessor::numModules] = { "IN", "CONSOLE", "EQ", "COMP", "MULTI", "STÉRÉO", "SAT", "LIMIT", "OUT" };
         static const char* names[MasterMixProcessor::numModules] = { "Entrée", "PreMix", "QMix", "CompMix", "Multibande", "Imageur", "Bande", "LMix", "Sortie" };
         g.drawText (m < 0 ? String ("ASSISTANT") : String::fromUTF8 (tags[m]), in.withHeight (10.0f * s), Justification::centredLeft, false);
+        if (m >= 0 && (ed.proc.soloModule.load() == m || (m == MasterMixProcessor::mEq && ed.proc.soloBand.load() >= 0)))
+        {
+            g.setColour (col::amber);
+            g.drawText ("SOLO", in.withHeight (10.0f * s).withTrimmedRight (10.0f * s), Justification::centredRight, false);
+        }
         // voyant de marche (cliquable) ; l'analyse affiche son état
         if (m < 0 || MasterMixProcessor::moduleOnParam (m) != nullptr)
         {
@@ -405,6 +411,8 @@ void ChainStrip::tick()
         const float v = meterOf (m);
         if (std::abs (v - lastGr[m]) > 0.01f) { lastGr[m] = v; changed = true; }
     }
+    const int solo = ed.proc.soloModule.load() * 64 + ed.proc.soloBand.load();
+    if (solo != lastSolo) { lastSolo = solo; changed = true; }
     if (changed || ed.proc.analyzer.state.load() == mm::MixAnalyzer::capturing) repaint();
 }
 
@@ -492,9 +500,11 @@ void Meters::paint (Graphics& g)
     g.setColour (col::accent);
     g.drawText (String::fromUTF8 ("CIBLE  ") + String (tg.shortName).toUpperCase() + String::fromUTF8 (" ▾"), targetRect().withTrimmedRight (6 * s), Justification::centredRight, false);
     const double M = ed.proc.momentary.load(), S = ed.proc.shortTerm.load(), TP = mm::gainToDb (ed.proc.truePeakMax.load() + 1e-12);
+    const bool codec = ed.proc.codecMode.load() > 0;
+    const double TPC = ed.proc.codecTp.load();
     struct Row { const char* n; double v; const char* u; Colour c; bool big; };
     const Row rows[6] = { { "INTÉGRÉ", integrated, "LUFS", col::accent, true }, { "COURT TERME", S, "LUFS", col::text, false }, { "MOMENTANÉ", M, "LUFS", col::text, false },
-                          { "TRUE PEAK", TP, "dBTP", col::red, false }, { "LRA", lra, "LU", col::text, false }, { "PLR", TP - integrated, "dB", col::text, false } };
+                          { codec ? "TP APRÈS CODEC" : "TRUE PEAK", codec ? TPC : TP, "dBTP", codec ? col::amber : col::red, false }, { "LRA", lra, "LU", col::text, false }, { "PLR", TP - integrated, "dB", col::text, false } };
     float y = 28.0f * s;
     for (int i = 0; i < 6; ++i)
     {
@@ -642,7 +652,7 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
     addChip ("R", { 396, 506, 26, 16 }, col::accent, [this] { return (int) proc.pv ("mon_listen") == 4; },
              [this] { proc.setParam ("mon_listen", (int) proc.pv ("mon_listen") == 4 ? 0.0f : 4.0f); });
     {
-        auto* ref = addChip (String::fromUTF8 ("Référence…"), { 430, 506, 150, 16 }, col::accent, [this] { return proc.pv ("mon_ref") > 0.5f; },
+        auto* ref = addChip (String::fromUTF8 ("Référence…"), { 430, 506, 128, 16 }, col::accent, [this] { return proc.pv ("mon_ref") > 0.5f; },
                              [this] { if (! proc.hasReference()) loadReference(); else toggleParam ("mon_ref"); });
         ref->textFn = [this] { return proc.hasReference() ? String::fromUTF8 ("Réf. : ") + proc.referenceName() : String::fromUTF8 ("Charger une référence…"); };
         ref->onRight = [this]
@@ -653,6 +663,41 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
             m.addItem (2, "Clear reference", proc.hasReference());
             m.showMenuAsync (menuAt(), [this] (int r) { if (r == 1) loadReference(); else if (r == 2) proc.clearReference(); });
         };
+    }
+    // écoute d'un module seul (le module affiché) ou d'une bande d'EQ seule
+    {
+        auto* solo = addChip ("Solo", { 562, 506, 70, 16 }, col::accent, [this] { return proc.soloModule.load() >= 0 || proc.soloBand.load() >= 0; }, [this]
+        {
+            if (proc.soloModule.load() >= 0 || proc.soloBand.load() >= 0) { proc.soloModule = -1; proc.soloBand = -1; showStatus (String::fromUTF8 ("ÉCOUTE NORMALE")); return; }
+            const int m = proc.selectedModule.load();
+            if (m < MasterMixProcessor::mConsole || m > MasterMixProcessor::mLimit) { showStatus (String::fromUTF8 ("AFFICHEZ UN MODULE POUR L'ÉCOUTER SEUL")); return; }
+            proc.soloModule = m;
+            showStatus (String::fromUTF8 ("MODULE SEUL : ") + moduleName (m).toUpperCase());
+        });
+        solo->textFn = [this]
+        {
+            if (proc.soloBand.load() >= 0) return String::fromUTF8 ("Bande ") + String (proc.soloBand.load() + 1) + String::fromUTF8 (" seule");
+            if (proc.soloModule.load() >= 0) return moduleName (proc.soloModule.load()) + String::fromUTF8 (" seul");
+            return String ("Solo");
+        };
+    }
+    // écoute codec (simulation)
+    {
+        auto* codec = addChip ("Codec", { 636, 506, 88, 16 }, col::amber, [this] { return proc.codecMode.load() > 0; }, [this]
+        {
+            PopupMenu m; m.setLookAndFeel (&menuLnf);
+            MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::amber, String::fromUTF8 ("Écoute codec"), String::fromUTF8 ("Simulation, pas un encodeur"));
+            m.addItem (1, String::fromUTF8 ("Coupée"), true, proc.codecMode.load() == 0);
+            m.addItem (2, String::fromUTF8 ("MP3 128 kb/s (coupure 16 kHz)"), true, proc.codecMode.load() == 1);
+            m.addItem (3, String::fromUTF8 ("AAC 256 kb/s (coupure 19,5 kHz)"), true, proc.codecMode.load() == 2);
+            m.showMenuAsync (menuAt(), [this] (int r)
+            {
+                if (r < 1) return;
+                proc.codecMode = r - 1;
+                showStatus (r == 1 ? String::fromUTF8 ("ÉCOUTE CODEC COUPÉE") : String::fromUTF8 ("ÉCOUTE ") + String (MasterMixProcessor::codecName (r - 1)).toUpperCase());
+            });
+        });
+        codec->textFn = [this] { const int c = proc.codecMode.load(); return c == 1 ? String ("MP3 128") : c == 2 ? String ("AAC 256") : String::fromUTF8 ("Codec ▾"); };
     }
     addChip ("A", { 822, 15, 20, 16 }, col::accent, [this] { return proc.abSlot.load() == 0; }, [this] { proc.switchAB (0); showStatus ("A"); });
     addChip ("B", { 846, 15, 20, 16 }, col::accent, [this] { return proc.abSlot.load() == 1; }, [this] { proc.switchAB (1); showStatus ("B"); });
@@ -834,7 +879,7 @@ void MasterMixEditor::mouseDown (const MouseEvent& e)
         m.addItem (901, "Load preset...");
         m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (pill().toNearestInt())), [this] (int r)
         {
-            if (r == 1) proc.loadFactoryPreset (0);
+            if (r == 1) { proc.pushHistory (String::fromUTF8 ("Avant « Neutre »")); proc.loadFactoryPreset (0); }
             else if (r == 900) savePreset();
             else if (r == 901) loadPreset();
             repaint();
@@ -856,6 +901,7 @@ void MasterMixEditor::prevNextPreset (int dir)
     const int n = (cur + dir + files.size()) % files.size();
     if (auto xml = parseXML (files[n]))
     {
+        proc.pushHistory (String::fromUTF8 ("Avant chargement d'un preset"));
         proc.loadFullTree (ValueTree::fromXml (*xml), false);
         proc.presetName = files[n].getFileNameWithoutExtension(); proc.presetDirty = false;
         repaint();
@@ -888,7 +934,8 @@ void MasterMixEditor::loadPreset()
         if (! f.existsAsFile()) return;
         if (auto xml = parseXML (f))
         {
-            proc.loadFullTree (ValueTree::fromXml (*xml), false);
+            proc.pushHistory (String::fromUTF8 ("Avant chargement d'un preset"));
+        proc.loadFullTree (ValueTree::fromXml (*xml), false);
             proc.presetName = f.getFileNameWithoutExtension(); proc.presetDirty = false;
         }
         repaint();
@@ -965,6 +1012,17 @@ void MasterMixEditor::showMainMenu()
     m.addSubMenu ("Linear phase quality", q);
     m.addSubMenu ("Reference", ref);
     m.addItem (143, "Reset loudness meters");
+    {
+        PopupMenu hist;
+        hist.addItem (150, String::fromUTF8 ("Annuler : ") + (proc.history.empty() ? String::fromUTF8 ("rien") : proc.undoLabel()), ! proc.history.empty());
+        hist.addSeparator();
+        for (int i = (int) proc.history.size(); --i >= 0;)
+            hist.addItem (400 + i, proc.history[(size_t) i].when.toString (false, true, true, true) + "  " + proc.history[(size_t) i].label);
+        if (proc.history.empty()) hist.addItem (151, String::fromUTF8 ("Aucun état mémorisé"), false, false);
+        hist.addSeparator();
+        hist.addItem (152, String::fromUTF8 ("Mémoriser l'état actuel"));
+        m.addSubMenu (String::fromUTF8 ("Historique des réglages"), hist);
+    }
     m.addSeparator();
     m.addSubMenu ("MIDI", midi);
     m.addSubMenu ("Plugin size", size);
@@ -978,6 +1036,9 @@ void MasterMixEditor::showMainMenu()
         else if (r == 110) loadReference();
         else if (r == 111) proc.clearReference();
         else if (r == 143) proc.resetMeters = true;
+        else if (r == 150) { const auto l = proc.undoLabel(); if (proc.undo()) showStatus (String::fromUTF8 ("ANNULÉ : ") + l.toUpperCase()); }
+        else if (r == 152) { proc.pushHistory (String::fromUTF8 ("Mémorisé à la main")); showStatus (String::fromUTF8 ("ÉTAT MÉMORISÉ")); }
+        else if (r >= 400 && r < 400 + (int) proc.history.size()) { proc.restoreHistory (r - 400); showStatus (String::fromUTF8 ("RETOUR À UN ÉTAT ANTÉRIEUR")); }
         else if (r == 161) proc.learnParam = -1;
         else if (r == 162) for (auto& x : proc.ccMap) x = -1;
         else if (r >= 170 && r < 173) { proc.uiSizeIdx = r == 170 ? -1 : r - 170; setScaleIndex (r - 170); }
@@ -1102,4 +1163,10 @@ void MasterMixEditor::timerCallback()
     inKnob.tick(); ceilKnob.tick();
     pills.update();
     for (auto& c : chips) { const bool on = c->isOn ? c->isOn() : false; if (on != c->lastOn || c->textFn) c->repaint(); }
+}
+
+String MasterMixEditor::moduleName (int m) const
+{
+    static const char* n[MasterMixProcessor::numModules] = { "Entrée", "Console", "EQ", "Compression", "Multibande", "Stéréo", "Bande", "Limiteur", "Sortie" };
+    return String::fromUTF8 (n[jlimit (0, (int) MasterMixProcessor::numModules - 1, m)]);
 }

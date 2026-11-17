@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <juce_dsp/juce_dsp.h>
 #include <vector>
 #include <array>
@@ -151,6 +152,13 @@ namespace mm
             fifo.finishedWrite (z1 + z2);
             grLim.store (std::max (grLim.load (std::memory_order_relaxed), limGr), std::memory_order_relaxed);
             grComp.store (std::max (grComp.load (std::memory_order_relaxed), compGr), std::memory_order_relaxed);
+        }
+
+        // analyse hors temps réel (référence) : attend qu'il y ait de la place dans la file
+        void pushWaiting (const float* L, const float* R, int n, const std::function<bool()>& stop)
+        {
+            while (fifo.getFreeSpace() < n) { if (stop()) return; juce::Thread::sleep (2); }
+            push (L, R, n, 0.0f, 0.0f);
         }
 
         MixReport report;                 // lu par le thread de messages quand state == done

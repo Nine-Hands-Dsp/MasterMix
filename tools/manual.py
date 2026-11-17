@@ -52,6 +52,10 @@ pages = {m: crop_u(shot(m), SCREEN, "page_%d.png" % m) for m in (IN, CON, EQ, CO
 chainp = crop_u(src, (10, 46, 950, 102), "chain.png")
 macrosp = crop_u(src, (183, 380, 760, 530), "macros.png")
 metersp = crop_u(src, (768, 110, 950, 372), "meters.png")
+_ref = Image.open(os.path.join(SHOTS, "mm_1600_ref.png")).convert("RGB"); _alb = Image.open(os.path.join(SHOTS, "mm_1600_album.png")).convert("RGB")
+refp = crop_u(_ref, SCREEN, "page_ref.png")
+albp = crop_u(_alb, (10, 110, 450, 372), "page_album.png")
+ecoutep = crop_u(_alb, (183, 492, 760, 530), "ecoute.png")
 
 # ---------- couverture : fenêtre détourée (coins arrondis) sur fond noir, reflet au sol, halo violet très doux ----------
 cov = shot(ANA)
@@ -85,6 +89,7 @@ def img(path, width):
 st = {
     "h1": ParagraphStyle("h1", fontName="PopB", fontSize=20, leading=24, textColor=ACC, spaceAfter=8, spaceBefore=4, keepWithNext=1),
     "h2": ParagraphStyle("h2", fontName="PopM", fontSize=13, leading=17, textColor=DARK, spaceAfter=4, spaceBefore=10, keepWithNext=1),
+    "h3": ParagraphStyle("h3", fontName="PopM", fontSize=10.6, leading=14, textColor=ACC, spaceAfter=3, spaceBefore=8, keepWithNext=1),
     "p": ParagraphStyle("p", fontName="Pop", fontSize=9.6, leading=14, textColor=DARK, spaceAfter=5),
     "small": ParagraphStyle("small", fontName="Pop", fontSize=8.2, leading=11.5, textColor=GREY, spaceAfter=6),
     "cell": ParagraphStyle("cell", fontName="Pop", fontSize=8.4, leading=11, textColor=DARK),
@@ -171,6 +176,17 @@ f.append(P("Le volume final", "h2"))
 f.append(P("L'assistant ne vise pas une norme : il <b>rejoue le limiteur sur tout le morceau</b> écouté et cherche le gain le plus fort pour lequel son travail reste inaudible. Pour un mix aux attaques franches : 2,5 dB de réduction moyenne au plus, 7 dB sur les 1 % de passages les plus sollicités. Pour un mix dense, où la réduction est continue et s'entend comme un écrasement : 1,8 et 5 dB. Dans tous les cas, au moins 7 dB d'écart entre les crêtes et la sonie. Avec un plafond de −1 dBTP, le master sort aussi fort que le morceau le permet, fort comme les sorties actuelles, sans distorsion audible. Le gain du limiteur est calculé au moment d'appliquer, d'après ce que la chaîne réglée à cet instant (EQ, compression) ajoute ou retire ; avec <b>Tout appliquer</b>, il est posé en dernier. Le contrôle du master ajuste ensuite : il redonne de l'attaque si les transitoires se sont tassées, baisse le gain si le limiteur dépasse 4,5 dB de réduction moyenne ou si le PLR passe sous 6,5 dB, le monte s'il reste de la marge, et retouche l'équilibre tonal que le mono du grave, la saturation ou le limiteur ont déplacé."))
 f.append(P("Les règles de l'assistant sont des repères d'écoute éprouvés, pas des mesures absolues : gardez toujours le dernier mot à l'oreille, en comparant avec <b>Gain match</b> et un morceau de <b>référence</b>.", "small"))
 
+f.append(P("Les outils de séance", "h2"))
+f.append(P("Quatre boutons en haut de l'assistant accompagnent la séance : <b>Annuler</b>, <b>Référence</b>, <b>Album</b> et <b>Rapport</b>."))
+f.append(P("Annuler et historique des réglages", "h3"))
+f.append(P("Chaque application d'une suggestion (ou de <b>Tout appliquer</b>), chaque passage A / B et chaque chargement de preset mémorise d'abord l'état complet de MasterMix : tous les modules, les bandes de l'EQ et les moteurs. <b>Annuler</b> revient à l'état d'avant la dernière action, autant de fois que nécessaire, et remet les suggestions concernées en « non appliquées ». Clic droit sur le fond &gt; <b>Historique des réglages</b> : les 40 derniers états, avec l'heure, pour revenir à n'importe lequel (l'état quitté est mémorisé à son tour) ; <b>Mémoriser l'état actuel</b> ajoute un repère à la main. L'historique dure le temps de la séance."))
+f.append(KeepTogether([P("Référence comparée", "h3"), img(refp, W),
+    P("Le morceau de référence chargé (Référence &gt; Charger une référence…, ou le bouton de la zone Écoute) est analysé en arrière-plan, comme un mix : son spectre moyen se superpose en <b>orange</b> à celui du mix ou du master, calé sur le même niveau moyen entre 200 Hz et 8 kHz, et ses mesures s'affichent sous celles du morceau (« réf. »). <b>Rapprocher le master de la référence</b> ajoute en tête de liste des pistes chiffrées : pente du spectre (plateau Baxandall), grave, bas médium, présence, air (la moitié de l'écart seulement, le reste se juge à l'oreille), largeur de l'image et, après « Contrôler le master », sonie (sans descendre sous 6,5 dB de PLR). La référence doit durer au moins 10 secondes.", "small")]))
+f.append(KeepTogether([P("Mode album", "h3"), img(albp, W * 0.62),
+    P("Chaque titre d'un album a son propre MasterMix. Dans chacun : réglez le master, lancez <b>Contrôler le master</b>, puis <b>Album &gt; Ajouter ce titre</b>. Tous les titres sont écrits dans un même fichier (Documents/Nine Hands DSP/MasterMix Albums/&lt;nom de l'album&gt;.json), partagé entre les instances : la vue album affiche pour chaque titre la sonie, l'<b>écart</b> à la médiane de l'album (orange au-delà de 1 LU), le PLR, la pente du spectre, le grave et l'air ; le titre en cours est surligné. <b>Aligner ce titre sur l'album</b> propose de régler le limiteur sur la sonie médiane des autres titres (un titre calme peut rester 1 à 3 LU en dessous : l'assistant le signale), d'incliner la tonalité vers la pente moyenne et de rapprocher le grave et l'air. <b>Nouvel album…</b> et <b>Changer d'album</b> choisissent le fichier ; le nom de l'album et l'identité du titre sont enregistrés avec le projet. Le nom du titre est celui de la piste du DAW quand il le transmet.", "small")]))
+f.append(P("Rapport de séance", "h3"))
+f.append(P("<b>Rapport</b> enregistre et ouvre une page HTML (Documents/Nine Hands DSP/MasterMix Rapports) : mesures du mix, du master et de la référence côte à côte (sonie, true peak, PLR, LRA, pente, transitoires, corrélation, Side, les 7 zones), travail du limiteur, true peak après codec si l'écoute codec a servi, toutes les suggestions (appliquées ou non) et leur détail, le journal de la séance (applications et annulations, avec l'heure), puis les réglages retenus : ordre de la chaîne, tous les paramètres et les bandes de l'EQ. De quoi archiver un master ou le refaire plus tard."))
+
 # ---------- 5. Chaîne et macros ----------
 f.append(P("5. La chaîne et les macros", "h1"))
 f.append(img(chainp, W)); f.append(Spacer(1, 2 * mm))
@@ -232,9 +248,12 @@ f.append(table([["Écoute", "Rôle"],
                 ["Delta", "On n'entend que ce que MasterMix change (sortie moins entrée, à volume égal)."],
                 ["Mono, Side, L, R", "Écoute du mono (vérifier la compatibilité), du Side seul, du canal gauche ou droit."],
                 ["Référence", "Charge un morceau du commerce (WAV, AIFF, FLAC, OGG, MP3) et le joue à la place du master, au même volume. Clic : écouter / revenir ; clic droit : charger une autre référence ou la retirer."],
-                ["A / B", "Deux jeux de réglages complets, enregistrés avec le projet."]],
+                ["A / B", "Deux jeux de réglages complets, enregistrés avec le projet."],
+                ["Solo", "Écoute le module affiché seul : les autres modules passent en bypass, la latence reste la même (le module seul porte la mention SOLO dans la chaîne, les autres s'estompent). Clic droit sur une bande de l'EQ &gt; <b>Écouter cette bande seule</b> : on n'entend que la zone qu'elle travaille (cloche : passe-bande à sa fréquence et à son Q ; plateau ou coupe-bas / haut : tout ce qui est sous ou au-dessus), à sa place Mid, Side, gauche, droite ou stéréo. Un clic sur Solo revient à l'écoute normale."],
+                ["Codec", "Simulation de l'encodage MP3 128 kb/s (coupure vers 16 kHz) ou AAC 256 kb/s (19,5 kHz) : on entend le haut du spectre tel qu'il sortira, et la ligne <b>TP APRÈS CODEC</b> remplace TRUE PEAK : la coupure raide fait remonter les crêtes, souvent de 0,5 à 1 dB au-dessus du plafond. Si elles dépassent 0 dBTP, baissez le plafond du limiteur. Ce n'est pas un encodeur : le bruit de quantification du codec n'est pas reproduit."]],
                [28 * mm, W - 28 * mm]))
-f.append(P("Gain match, Delta, Mono, Side, L, R et Référence ne servent qu'à l'écoute : coupez-les avant l'export. Les mesures portent sur la sortie, avant ces fonctions d'écoute.", "small"))
+f.append(img(ecoutep, W))
+f.append(P("Gain match, Delta, Mono, Side, L, R, Référence, Solo et Codec ne servent qu'à l'écoute : coupez-les avant l'export. Les mesures portent sur la sortie, avant ces fonctions d'écoute.", "small"))
 
 # ---------- 9. MIDI, fenêtre, presets ----------
 f.append(P("8. MIDI et automation", "h1"))

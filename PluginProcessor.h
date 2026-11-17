@@ -104,12 +104,50 @@ public:
     void startAnalysis (bool outputCheck);
     void finishAnalysis();
     bool pollAnalysis();                                     // thread de messages : true quand de nouvelles suggestions sont prêtes
-    void applySuggestion (int index);
+    void applySuggestion (int index, bool record = true);
     void applyAll();
     double predictChainDb() const;                          // sonie ajoutée / retirée par la chaîne actuelle avant le limiteur (dB)
     static constexpr int kAnalogOs = 2;                     // étages VCA / Vari-Mu / transfo / bande : 2^2 = 4x
     int  analysisGeneration = 0;
     float targetLufs = -200.0f;                              // sonie visée par la dernière analyse du mix
+
+    //------------------------------------------------------------------ annulation et historique des réglages (thread de messages)
+    struct Snapshot { juce::String label; juce::Time when; juce::ValueTree state; std::vector<bool> applied; };
+    std::vector<Snapshot> history;                           // le plus récent en dernier
+    void pushHistory (const juce::String& label);            // mémorise l'état actuel avant un changement
+    bool undo();                                             // revient à l'état d'avant la dernière action mémorisée
+    void restoreHistory (int index);                         // revient à un état de l'historique
+    juce::String undoLabel() const { return history.empty() ? juce::String() : history.back().label; }
+
+    //------------------------------------------------------------------ écoute : module seul, bande d'EQ seule, codec
+    std::atomic<int> soloModule { -1 };                      // module écouté seul (les autres en bypass, latence conservée)
+    std::atomic<int> soloBand { -1 };                        // bande d'EQ écoutée seule (filtre passe-bande à sa place M / S / L / R)
+    std::atomic<int> codecMode { 0 };                        // 0 coupé, 1 MP3 128 kb/s, 2 AAC 256 kb/s (simulation)
+    static const char* codecName (int m);
+    std::atomic<float> codecTp { -200.0f };                  // true peak maximal après codec (dBTP)
+    bool moduleActive (int m) const;                         // interrupteur du module et solo
+
+    //------------------------------------------------------------------ référence analysée (comparaison sur l'écran de l'assistant)
+    mm::MixReport refReport;                                 // valide quand refAnalysed
+    std::atomic<bool> refAnalysed { false };
+    std::atomic<float> refProgress { 0.0f };                 // -1 : référence trop courte
+    std::atomic<bool> uiRefOverlay { true }, uiAlbum { false };   // affichage de l'assistant
+    std::vector<mm::Suggestion> referenceAdvice() const;     // pistes pour se rapprocher de la référence
+
+    //------------------------------------------------------------------ mode album (fichier partagé par les instances de chaque titre)
+    struct AlbumTrack { juce::String id, name; double lufs = -200, plr = 0, lra = 0, tp = -200, slope = 0; std::array<float, mm::MixReport::kZones> zones {}; juce::Time when; };
+    juce::String albumName { juce::String::fromUTF8 ("Album") }, trackId, trackName;
+    static juce::File albumFolder();
+    juce::File albumFile() const { return albumFolder().getChildFile (juce::File::createLegalFileName (albumName) + ".json"); }
+    std::vector<AlbumTrack> readAlbum() const;
+    bool addToAlbum (juce::String& why);                     // le dernier contrôle du master de ce titre
+    std::vector<mm::Suggestion> albumAdvice (const std::vector<AlbumTrack>& tracks) const;
+    void updateTrackProperties (const TrackProperties& p) override { if (p.name.has_value()) trackName = *p.name; }
+    mm::MixReport outputReport;                              // dernier contrôle du master
+
+    //------------------------------------------------------------------ rapport de séance
+    juce::File exportReport (juce::String& error);
+    juce::StringArray appliedLog;                            // suggestions appliquées pendant la séance (heure, titre)
 
     //------------------------------------------------------------------ comparaisons A / B (réglages complets)
     std::atomic<int> abSlot { 0 };
@@ -208,6 +246,20 @@ private:
 
     // A / B
     juce::ValueTree abState[2];
+
+    // écoute codec (simulation de la bande passante de l'encodeur) et bande d'EQ seule
+    mm::CodecSim codecSim;
+    lmix::Loudness loudCodec;
+    int lastCodec = 0;
+    juce::AudioBuffer<float> preEq;
+    mm::Biquad bandBp[2];
+    double bandF = -1, bandQ = -1; int bandPlace = -1;
+
+    // analyse hors temps réel de la référence
+    std::unique_ptr<juce::Thread> refJob;
+    mm::MixAnalyzer refAnalyzer;
+    void analyseReference();
+    void bandSolo (float* L, float* R, int n, int band);   // thread audio
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MasterMixProcessor)
 };

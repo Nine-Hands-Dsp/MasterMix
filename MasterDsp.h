@@ -75,6 +75,11 @@ namespace mm
             const double w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q);
             set ((1 + c) * 0.5, -(1 + c), (1 + c) * 0.5, 1 + al, -2 * c, 1 - al);
         }
+        void bandPass (double f, double q, double fs)          // gain 0 dB au centre
+        {
+            const double w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q);
+            set (al, 0, -al, 1 + al, -2 * c, 1 - al);
+        }
         void lowPass (double f, double q, double fs)
         {
             const double w = wOf (f, fs), c = std::cos (w), al = std::sin (w) / (2.0 * q);
@@ -305,6 +310,38 @@ namespace mm
             }
         }
         static const char* name (int t) { static const char* n[numTypes] = { "Off", "Nickel", "Iron", "Steel" }; return n[std::clamp (t, 0, numTypes - 1)]; }
+    };
+
+    //------------------------------------------------------------------ écoute codec (simulation)
+    // Ce n'est pas un encodeur : il reproduit ce qui fait monter les crêtes à l'encodage, la coupure raide du haut
+    // du spectre (passe-bas de Butterworth d'ordre 8) qui fait
+    // osciller le signal autour des crêtes déjà limitées. MP3 128 kb/s : coupure vers 16 kHz ; AAC 256 kb/s : 19,5 kHz.
+    struct CodecSim
+    {
+        Biquad lp[2][4];
+        int mode = -1; double fs = 48000; bool bypass = true;
+        void prepare (double sr) { fs = sr; mode = -1; }
+        void design (int m)
+        {
+            mode = m;
+            const double fc = m == 1 ? 16000.0 : 19500.0;
+            bypass = m == 0 || fc > fs * 0.45;
+            static const double qs[4] = { 0.5097955791, 0.6013448869, 0.8999762231, 2.5629154477 };   // Butterworth d'ordre 8
+            for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) { lp[c][k].lowPass (fc, qs[k], fs); lp[c][k].reset(); }
+        }
+        void process (float* L, float* R, int n, int m)
+        {
+            if (m != mode) design (m);
+            if (bypass) return;
+            float* ch[2] = { L, R };
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < n; ++i)
+                {
+                    double v = ch[c][i];
+                    for (int k = 0; k < 4; ++k) v = lp[c][k].tick (v);
+                    ch[c][i] = (float) v;
+                }
+        }
     };
 
     //------------------------------------------------------------------ bande 1/2" façon ATR-102 (à appeler au double de la fréquence)

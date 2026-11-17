@@ -240,6 +240,95 @@ int main (int argc, char** argv)
         std::printf ("sortie : I %.1f LUFS, crête échantillon %.2f dBFS, TP %.2f dBTP, GR limiteur %.1f dB\n", lmix::Loudness::integrated (h), mm::gainToDb (mx), mm::gainToDb (p.truePeakMax.load()), p.lim.grNow.load());
     }
 
+    //------------------------------------------------------------------ 2 bis. outils de séance
+    {
+        auto procOnce = [&] (double sec) { run (p, tm, sec); MessageManager::getInstance()->runDispatchLoopUntil (50); };
+        // annulation
+        std::printf ("OUTILS DE SÉANCE\n");
+        const float g0 = p.pv ("lim_gain");
+        int bands0 = 0; for (int b = 0; b < qmix::kNumBands; ++b) bands0 += p.eq.bandValues (b).used ? 1 : 0;
+        const auto hist0 = p.history.size();
+        p.setParam ("lim_gain", g0 + 5.0f);
+        p.pushHistory ("test");
+        p.setParam ("lim_gain", g0 + 9.0f);
+        const bool u = p.undo();
+        std::printf ("  annulation : %s, gain du limiteur %.1f -> %.1f (attendu %.1f), historique %d états\n", u ? "OK" : "ÉCHEC", g0 + 9.0f, p.pv ("lim_gain"), g0 + 5.0f, (int) hist0);
+        p.setParam ("lim_gain", g0);
+        { int b1 = 0; for (int b = 0; b < qmix::kNumBands; ++b) b1 += p.eq.bandValues (b).used ? 1 : 0; std::printf ("  bandes d'EQ conservées : %d / %d\n", b1, bands0); }
+        // module seul : la latence ne bouge pas, les autres modules passent en bypass
+        const int lat0 = p.getLatencySamples();
+        p.soloModule = MasterMixProcessor::mEq; procOnce (0.5);
+        std::printf ("  EQ seul : latence %d (avant %d), limiteur actif %d, console active %d, EQ actif %d\n", p.getLatencySamples(), lat0,
+                     (int) p.moduleActive (MasterMixProcessor::mLimit), (int) p.moduleActive (MasterMixProcessor::mConsole), (int) p.moduleActive (MasterMixProcessor::mEq));
+        p.soloModule = -1;
+        // bande seule : énergie dans la bande, rien ailleurs
+        {
+            int b = -1; for (int k = 0; k < qmix::kNumBands; ++k) if (p.eq.bandValues (k).used && p.eq.bandValues (k).type == qmix::bell) { b = k; break; }
+            if (b >= 0)
+            {
+                p.soloBand = b; std::vector<float> y; run (p, tm, 2.0, 512, &y);
+                double e = 0; for (size_t i = y.size() / 2; i < y.size(); ++i) e += (double) y[i] * y[i];
+                std::printf ("  bande %d seule (%.0f Hz, place %d) : niveau %.1f dBFS RMS\n", b + 1, p.eq.bandValues (b).freq, p.eq.bandValues (b).place, 10.0 * std::log10 (e / (y.size() / 2) + 1e-20));
+                p.soloBand = -1; procOnce (0.3);
+            }
+        }
+        // codec
+        for (int cm : { 1, 2 })
+        {
+            p.codecMode = cm; p.resetMeters = true; procOnce (6.0);
+            std::printf ("  codec %s : true peak master %.2f dBTP, après codec %.2f dBTP\n", MasterMixProcessor::codecName (cm), mm::gainToDb (p.truePeakMax.load()), p.codecTp.load());
+        }
+        p.codecMode = 0; procOnce (0.2);
+        // référence : le même mix, plus brillant et plus large, exporté en WAV puis chargé
+        {
+            File wav ("/tmp/mm_reference.wav"); wav.deleteFile();
+            {
+                TestMix tr (fs); mm::Biquad hs[2]; for (auto& h : hs) h.highShelf (3000.0, 0.7, 5.0, fs);
+                WavAudioFormat fmt;
+                std::unique_ptr<AudioFormatWriter> w (fmt.createWriterFor (new FileOutputStream (wav), fs, 2, 24, {}, 0));
+                AudioBuffer<float> b (2, 4800);
+                for (int k = 0; k < 300; ++k)
+                {
+                    for (int i = 0; i < 4800; ++i)
+                    {
+                        float l, r; tr.next (l, r);
+                        const float m = 0.5f * (l + r), sd = 0.5f * (l - r) * 1.8f;
+                        b.setSample (0, i, (float) hs[0].tick ((m + sd) * 1.4)); b.setSample (1, i, (float) hs[1].tick ((m - sd) * 1.4));
+                    }
+                    w->writeFromAudioSampleBuffer (b, 0, 4800);
+                }
+            }
+            String err;
+            const bool ok = p.loadReference (wav, err);
+            for (int i = 0; i < 600 && ! p.refAnalysed.load(); ++i) MessageManager::getInstance()->runDispatchLoopUntil (20);
+            std::printf ("  référence chargée %d, analysée %d : I %.1f LUFS, pente %.1f dB/oct, side %.1f dB\n", (int) ok, (int) p.refAnalysed.load(), p.refReport.integrated, p.refReport.slope, p.refReport.sideDb);
+            for (auto& x : p.referenceAdvice()) std::printf ("   [%d] %s\n       %s\n", x.severity, x.title.toRawUTF8(), x.detail.toRawUTF8());
+        }
+        // album
+        {
+            p.albumName = "Test MasterMix"; p.albumFile().deleteFile(); p.trackName = "Titre 1 (ce master)";
+            String why; const bool ok = p.addToAlbum (why);
+            auto v = JSON::parse (p.albumFile());
+            if (auto* arr = v["tracks"].getArray())
+                for (int k = 0; k < 3; ++k)
+                {
+                    auto* o = new DynamicObject(); o->setProperty ("id", "autre" + String (k)); o->setProperty ("name", "Titre " + String (k + 2));
+                    o->setProperty ("lufs", -9.6 - 0.3 * k); o->setProperty ("plr", 8.5); o->setProperty ("lra", 4.0); o->setProperty ("tp", -1.0); o->setProperty ("slope", -4.2);
+                    Array<var> z; for (int i = 0; i < 7; ++i) z.add (i == 1 ? -4.0 : 0.0); o->setProperty ("zones", z); o->setProperty ("when", (int64) 0);
+                    arr->add (var (o));
+                }
+            p.albumFile().replaceWithText (JSON::toString (v));
+            std::printf ("  album : ajout %d (%s), %d titres lus\n", (int) ok, why.toRawUTF8(), (int) p.readAlbum().size());
+            for (auto& x : p.albumAdvice (p.readAlbum())) std::printf ("   [%d] %s\n       %s\n", x.severity, x.title.toRawUTF8(), x.detail.toRawUTF8());
+        }
+        // rapport
+        {
+            String err; const auto f = p.exportReport (err);
+            std::printf ("  rapport : %s (%d octets) %s\n", f.getFullPathName().toRawUTF8(), (int) f.getSize(), err.toRawUTF8());
+            if (f.existsAsFile()) f.copyFileTo (File (outDir).getChildFile ("rapport.html"));
+        }
+    }
+
     //------------------------------------------------------------------ 3. captures de l'interface
     {
         std::unique_ptr<MasterMixEditor> ed (dynamic_cast<MasterMixEditor*> (p.createEditor()));
@@ -259,6 +348,21 @@ int main (int argc, char** argv)
                 }
                 auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
                 File f (outDir + "/mm_" + String (size) + "_" + String (m) + ".png");
+                if (m == (int) MasterMixEditor::kAnalysis && size == 1600)
+                {
+                    // assistant avec la référence superposée et les pistes vers la référence, puis la vue album
+                    auto ref = p.referenceAdvice();
+                    p.suggestions.insert (p.suggestions.begin(), ref.begin(), ref.end());
+                    for (int k = 0; k < 4; ++k) ed->timerCallback();
+                    auto im1 = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                    { File fr (outDir + "/mm_1600_ref.png"); fr.deleteFile(); FileOutputStream os (fr); PNGImageFormat().writeImageToStream (im1, os); }
+                    p.uiAlbum = true; p.soloModule = MasterMixProcessor::mEq; p.codecMode = 1;
+                    for (int k = 0; k < 40; ++k) { run (p, tm, 0.05); ed->timerCallback(); }
+                    auto im2 = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                    { File fa (outDir + "/mm_1600_album.png"); fa.deleteFile(); FileOutputStream os (fa); PNGImageFormat().writeImageToStream (im2, os); }
+                    p.uiAlbum = false; p.soloModule = -1; p.codecMode = 0;
+                    p.suggestions.erase (p.suggestions.begin(), p.suggestions.begin() + (long) ref.size());
+                }
                 f.deleteFile();
                 FileOutputStream os (f);
                 PNGImageFormat().writeImageToStream (img, os);
