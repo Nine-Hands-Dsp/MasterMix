@@ -40,40 +40,49 @@ jobs:
           name: MasterMix-VST3-macOS
           path: out/MasterMix-VST3-macOS.zip
 
-  # Release GitHub (tag v<VERSION de CMakeLists>), fichiers à nom fixe : les boutons du README suivent chaque version
-  release:
+  # Release GitHub (tag v<VERSION de CMakeLists>), fichiers à nom fixe : les boutons du README suivent chaque version.
+  # Une publication par plateforme : Windows sort dès qu'il est prêt, même si les machines macOS de GitHub sont saturées.
+  release-windows:
     if: github.ref == 'refs/heads/main'
-    needs: [windows, macos]
+    needs: [windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - name: Version
-        id: v
-        run: echo "version=$(sed -n 's/^project([A-Za-z0-9_]* VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-      - name: Archives
-        run: |
-          (cd dist/MasterMix-VST3-Windows && zip -r -q "$GITHUB_WORKSPACE/MasterMix-VST3-Windows.zip" MasterMix.vst3)
-          cp dist/MasterMix-VST3-macOS/MasterMix-VST3-macOS.zip .
-          ls -l *.zip
-      - name: Notice
-        run: |
-          # dernière notice du dossier docs/ (hors guide MIDI), publiée sous un nom fixe
-          N=$(ls docs/*.pdf 2>/dev/null | grep -vi midi | sort -V | tail -1 || true)
-          if [ -n "$N" ]; then cp "$N" MasterMix-Notice.pdf; fi
+          name: MasterMix-VST3-Windows
+          path: dist/win
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v${{ steps.v.outputs.version }}"
-          FILES="MasterMix-VST3-Windows.zip MasterMix-VST3-macOS.zip"
-          [ -f MasterMix-Notice.pdf ] && FILES="$FILES MasterMix-Notice.pdf"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" $FILES --clobber
-          else
-            gh release create "$TAG" $FILES --target "$GITHUB_SHA" --latest --title "MasterMix $TAG" --notes "Installation : voir le README."
-          fi
+          V=$(sed -n 's/^project([A-Za-z0-9_]* VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt); TAG="v$V"
+          (cd dist/win && zip -r -q "$GITHUB_WORKSPACE/MasterMix-VST3-Windows.zip" MasterMix.vst3)
+          FILES="MasterMix-VST3-Windows.zip"
+          N=$(ls docs/*.pdf 2>/dev/null | grep -vi midi | sort -V | tail -1 || true)
+          if [ -n "$N" ]; then cp "$N" MasterMix-Notice.pdf; FILES="$FILES MasterMix-Notice.pdf"; fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --latest --title "MasterMix $TAG" --notes "Installation : voir le README." || true
+          gh release upload "$TAG" $FILES --clobber
+
+  release-macos:
+    if: github.ref == 'refs/heads/main'
+    needs: [macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: MasterMix-VST3-macOS
+          path: dist/mac
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^project([A-Za-z0-9_]* VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt); TAG="v$V"
+          cp dist/mac/MasterMix-VST3-macOS.zip .
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --latest --title "MasterMix $TAG" --notes "Installation : voir le README." || true
+          gh release upload "$TAG" MasterMix-VST3-macOS.zip --clobber
