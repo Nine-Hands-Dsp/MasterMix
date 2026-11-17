@@ -464,6 +464,7 @@ public:
         bRef->textFn = [this] { const float pr = ed.proc.refProgress.load(); return ed.proc.hasReference() && ! ed.proc.refAnalysed.load() && pr >= 0.0f && pr < 1.0f
                                     ? String::fromUTF8 ("Réf. ") + String ((int) (pr * 100)) + " %" : String::fromUTF8 ("Référence ▾"); };
         bAlbum->textFn = [] { return String::fromUTF8 ("Album ▾"); };
+        bReport->textFn = [] { return String::fromUTF8 ("Rapport ▾"); };
         bUndo->textFn = [this] { return ed.proc.history.empty() ? String ("Annuler") : String::fromUTF8 ("Annuler ↶"); };
     }
 
@@ -583,11 +584,11 @@ public:
     //---------------------------------------------------------------- rapport
     void exportReport()
     {
-        String err;
-        const auto f = ed.proc.exportReport (err);
-        if (f == File()) { ed.showStatus (err.toUpperCase()); return; }
-        ed.showStatus (String::fromUTF8 ("RAPPORT : ") + f.getFileName().toUpperCase());
-        f.startAsProcess();
+        PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
+        MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Rapport de séance"), String::fromUTF8 ("PDF avec la sauvegarde du mastering"));
+        m.addItem (1, String::fromUTF8 ("Enregistrer le rapport (PDF)…"));
+        m.addItem (2, String::fromUTF8 ("Charger un master (PDF)…"));
+        m.showMenuAsync (ed.menuAt(), [this] (int r) { if (r == 1) ed.saveReportPdf(); else if (r == 2) ed.loadMasterPdf(); });
     }
 
     void toggleCapture (bool output)

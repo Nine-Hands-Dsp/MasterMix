@@ -156,7 +156,7 @@ namespace MmUi
 }
 
 //==============================================================================
-class MasterMixEditor : public juce::AudioProcessorEditor, private juce::Timer
+class MasterMixEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer
 {
 public:
     explicit MasterMixEditor (MasterMixProcessor&);
@@ -178,6 +178,12 @@ public:
 
     void showStatus (const juce::String& s);
     void loadReferenceFile() { loadReference(); }
+    void saveReportPdf();                                  // rapport + sauvegarde du mastering, fenêtre « Enregistrer sous »
+    void loadMasterPdf();                                  // choisir un PDF de MasterMix puis ce qu'il faut remettre
+    void openLoadDialog (const juce::File& pdf);
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void filesDropped (const juce::StringArray& files, int, int) override;
+    std::unique_ptr<juce::Component> loadDialog;
     juce::String moduleName (int m) const;
     void showMainMenu();
     void showParamMidiMenu (juce::RangedAudioParameter* p, const juce::String& title);

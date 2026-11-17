@@ -536,6 +536,7 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
             codecSim.process (L, R, n, cm);
             for (int i = 0; i < n; ++i) loudCodec.process (L[i], R[i]);
             codecTp = (float) mm::gainToDb (loudCodec.tpMax + 1e-12);
+            codecTpLast = codecTp.load(); codecLast = cm;
         }
     }
 
@@ -656,7 +657,7 @@ bool MasterMixProcessor::loadReference (const File& f, String& error)
     const double I = lmix::Loudness::integrated (h);
     {
         const SpinLock::ScopedLockType l (refLock);
-        refBuf = std::move (out); refPos = 0; refName = f.getFileNameWithoutExtension();
+        refBuf = std::move (out); refPos = 0; refName = f.getFileNameWithoutExtension(); refPath = f.getFullPathName();
         refLufs = (float) I; refReady = true;
     }
     analyseReference();
@@ -666,7 +667,7 @@ bool MasterMixProcessor::loadReference (const File& f, String& error)
 void MasterMixProcessor::clearReference()
 {
     const SpinLock::ScopedLockType l (refLock);
-    refReady = false; refBuf.setSize (2, 0); refName = {}; refAnalysed = false;
+    refReady = false; refBuf.setSize (2, 0); refName = {}; refPath = {}; refAnalysed = false;
     if (auto* p = apvts.getParameter ("mon_ref")) p->setValueNotifyingHost (0.0f);
 }
 
@@ -675,6 +676,12 @@ void MasterMixProcessor::clearReference()
 //==============================================================================
 void MasterMixProcessor::startAnalysis (bool outputCheck)
 {
+    // la liste du mix (avec ce qui a été appliqué) est gardée pour le rapport quand on contrôle le master
+    if (outputCheck && ! suggestionsAreMaster)
+    {
+        mixSuggestions.clear();
+        for (auto& x : suggestions) if (x.origin == 0) mixSuggestions.push_back (x);
+    }
     suggestions.clear();
     analyzer.start (sr, outputCheck);
 }
@@ -686,7 +693,12 @@ bool MasterMixProcessor::pollAnalysis()
     if (analyzer.state.load() != mm::MixAnalyzer::done) return false;
     analyzer.state = mm::MixAnalyzer::idle;
     const auto& r = analyzer.report;
-    if (r.isOutput) outputReport = r;
+    if (r.isOutput)
+    {
+        outputReport = r;
+        suggestionsAreMaster = true;
+    }
+    else { suggestionsAreMaster = false; mixSuggestions.clear(); }
     if (r.isOutput) suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs, &analyzer.inputReport);
     else suggestions = mm::adviseMix (r, &targetLufs);
     ++analysisGeneration;
@@ -1268,82 +1280,3 @@ std::vector<mm::Suggestion> MasterMixProcessor::albumAdvice (const std::vector<A
     return out;
 }
 
-//==============================================================================
-//  Rapport de séance (HTML, s'ouvre dans le navigateur)
-//==============================================================================
-File MasterMixProcessor::exportReport (String& error)
-{
-    auto esc = [] (const String& t) { return t.replace ("&", "&amp;").replace ("<", "&lt;").replace (">", "&gt;"); };
-    auto f1 = [] (double v, const char* u) { return v > -150.0 ? String (v, 1) + " " + u : String::fromUTF8 ("—"); };
-    const auto& in = analyzer.inputReport;
-    const auto& out = outputReport;
-    String h;
-    h << "<!DOCTYPE html><html lang=\"fr\"><head><meta charset=\"utf-8\"><title>MasterMix - rapport de séance</title><style>"
-      << "body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;background:#0d1015;color:#e9eef4;max-width:980px;margin:32px auto;padding:0 20px;line-height:1.45}"
-      << "h1{font-size:26px;margin:0}h2{font-size:15px;letter-spacing:.12em;text-transform:uppercase;color:#a78bfa;margin-top:34px;border-bottom:1px solid #232a33;padding-bottom:6px}"
-      << ".sub{color:#8d96a4;margin:4px 0 0}table{border-collapse:collapse;width:100%;font-size:14px}td,th{padding:6px 8px;border-bottom:1px solid #1d232c;text-align:left}"
-      << "th{color:#8d96a4;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.06em}td.n{font-variant-numeric:tabular-nums;text-align:right}"
-      << ".ok{color:#2ed573}.no{color:#5d6675}.small{color:#8d96a4;font-size:12px}</style></head><body>";
-    h << "<h1>MasterMix &middot; rapport de séance</h1><p class=\"sub\">" << esc (trackName.isNotEmpty() ? trackName : presetName) << " &middot; "
-      << Time::getCurrentTime().formatted ("%d/%m/%Y, %Hh%M") << " &middot; NINE HANDS | DSP MasterMix " << JucePlugin_VersionString << "</p>";
-    // mesures
-    h << "<h2>Mesures</h2><table><tr><th></th><th>Mix (entrée)</th><th>Master (sortie)</th>" << (refAnalysed.load() ? "<th>Référence</th>" : "") << "</tr>";
-    auto row = [&] (const char* n, std::function<String (const mm::MixReport&)> fn)
-    {
-        h << "<tr><td>" << String::fromUTF8 (n) << "</td><td class=\"n\">" << (in.valid ? fn (in) : String::fromUTF8 ("—")) << "</td><td class=\"n\">" << (out.valid ? fn (out) : String::fromUTF8 ("—")) << "</td>";
-        if (refAnalysed.load()) h << "<td class=\"n\">" << fn (refReport) << "</td>";
-        h << "</tr>";
-    };
-    row ("Sonie intégrée", [&] (const mm::MixReport& r) { return f1 (r.integrated, "LUFS"); });
-    row ("True peak", [&] (const mm::MixReport& r) { return f1 (r.tp, "dBTP"); });
-    row ("PLR (crête / sonie)", [&] (const mm::MixReport& r) { return f1 (r.plr, "dB"); });
-    row ("LRA (plage de sonie)", [&] (const mm::MixReport& r) { return f1 (r.lra, "LU"); });
-    row ("Pente du spectre", [&] (const mm::MixReport& r) { return String (r.slope, 1) + " dB/oct"; });
-    row ("Transitoires", [&] (const mm::MixReport& r) { return mm::db1 (r.transient); });
-    row ("Corrélation / grave", [&] (const mm::MixReport& r) { return String (r.corr, 2) + " / " + String (r.lowCorr, 2); });
-    row ("Side / total", [&] (const mm::MixReport& r) { return mm::db1 (r.sideDb); });
-    static const char* zn[mm::MixReport::kZones] = { "Sub (20-45 Hz)", "Grave (45-120 Hz)", "Bas médium (120-500 Hz)", "Médium (500 Hz-2 kHz)", "Présence (2-5 kHz)", "Sibilances (5-10 kHz)", "Air (10-20 kHz)" };
-    for (int z = 0; z < mm::MixReport::kZones; ++z) row (zn[z], [z] (const mm::MixReport& r) { return mm::db1 (r.zoneDev[(size_t) z]); });
-    h << "</table><p class=\"small\">Zones : écart à la tendance du spectre du morceau lui-même (aucune courbe de référence imposée).</p>";
-    if (out.valid) h << "<p>Limiteur : " << String (out.limGrAvg, 1) << " dB de réduction moyenne, " << String (out.limGrMax, 1) << " dB au maximum.</p>";
-    if (codecMode.load() > 0 && codecTp.load() > -150) h << "<p>True peak après codec (" << codecName (codecMode.load()) << ", simulation) : " << String (codecTp.load(), 1) << " dBTP.</p>";
-    // suggestions
-    h << "<h2>Suggestions de l'assistant</h2><table><tr><th>Suggestion</th><th>Détail</th><th></th></tr>";
-    for (auto& x : suggestions)
-        h << "<tr><td>" << esc (x.title) << "</td><td class=\"small\">" << esc (x.detail) << "</td><td class=\"" << (x.applied ? "ok\">appliquée" : "no\">non appliquée") << "</td></tr>";
-    h << "</table>";
-    if (! appliedLog.isEmpty())
-    {
-        h << "<h2>Journal</h2><table>";
-        for (auto& l : appliedLog) h << "<tr><td class=\"small\">" << esc (l) << "</td></tr>";
-        h << "</table>";
-    }
-    // réglages
-    h << "<h2>Réglages retenus</h2><p>Chaîne : Entrée &rarr; ";
-    static const char* mn[numModules] = { "Entrée", "Console", "EQ", "Compression", "Multibande", "Stéréo", "Bande", "Limiteur", "Sortie" };
-    for (auto& o : order) { const int m = o.load(); h << String::fromUTF8 (mn[m]) << (moduleOn (m) ? "" : " (coupé)") << " &rarr; "; }
-    h << "Limiteur" << (moduleOn (mLimit) ? "" : " (coupé)") << " &rarr; Sortie</p><table><tr><th>Paramètre</th><th>Valeur</th></tr>";
-    for (auto* q : getParameters())
-        if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
-        {
-            if (rp->paramID.startsWith ("mon_")) continue;
-            h << "<tr><td>" << esc (rp->getName (64)) << "</td><td class=\"n\">" << esc (rp->getCurrentValueAsText()) << " " << esc (rp->getLabel()) << "</td></tr>";
-        }
-    h << "</table><h2>Bandes de l'EQ</h2><table><tr><th>Type</th><th>Fréquence</th><th>Gain</th><th>Q</th><th>Placement</th><th>Dynamique</th></tr>";
-    static const char* tn[] = { "Cloche", "Plateau grave", "Plateau aigu", "Coupe-bas", "Coupe-haut", "Encoche", "Passe-bande", "Tilt" };
-    static const char* pn[] = { "Stéréo", "Gauche", "Droite", "Mid", "Side" };
-    for (int b = 0; b < qmix::kNumBands; ++b)
-    {
-        const auto v = eq.bandValues (b);
-        if (! v.used) continue;
-        h << "<tr><td>" << String::fromUTF8 (tn[jlimit (0, 7, v.type)]) << (v.on ? "" : " (coupée)") << "</td><td class=\"n\">" << mm::hz (v.freq) << "</td><td class=\"n\">"
-          << (qmix::hasGain (v.type) ? mm::db1 (v.gain) : String::fromUTF8 ("—")) << "</td><td class=\"n\">" << String (v.q, 2) << "</td><td>" << pn[jlimit (0, 4, v.place)]
-          << "</td><td>" << (v.dyn ? String::fromUTF8 ("seuil ") + String (v.thresh, 1) + " dB, " + mm::db1 (v.range) : String::fromUTF8 ("—")) << "</td></tr>";
-    }
-    h << "</table></body></html>";
-    const auto dir = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Nine Hands DSP").getChildFile ("MasterMix Rapports");
-    dir.createDirectory();
-    const auto f = dir.getChildFile (File::createLegalFileName ((trackName.isNotEmpty() ? trackName : String ("MasterMix")) + " " + Time::getCurrentTime().formatted ("%Y-%m-%d %Hh%M")) + ".html");
-    if (! f.replaceWithText (h, false, false, "\n")) { error = String::fromUTF8 ("Impossible d'écrire le rapport"); return {}; }
-    return f;
-}

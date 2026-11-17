@@ -766,6 +766,7 @@ void MasterMixEditor::resized()
     for (auto& cr : chipRects) layoutChip (cr.first, cr.second);
     pills.setBounds (getLocalBounds());
     pills.toFront (false);
+    if (loadDialog != nullptr) { loadDialog->setBounds (getLocalBounds()); loadDialog->toFront (false); }
     hostLock.setMinimumSize (kW, kH);
 }
 
@@ -1169,4 +1170,143 @@ String MasterMixEditor::moduleName (int m) const
 {
     static const char* n[MasterMixProcessor::numModules] = { "Entrée", "Console", "EQ", "Compression", "Multibande", "Stéréo", "Bande", "Limiteur", "Sortie" };
     return String::fromUTF8 (n[jlimit (0, (int) MasterMixProcessor::numModules - 1, m)]);
+}
+
+//==============================================================================
+//  Rapport PDF et sauvegarde du mastering
+//==============================================================================
+void MasterMixEditor::saveReportPdf()
+{
+    auto dir = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Nine Hands DSP").getChildFile ("MasterMix Rapports");
+    dir.createDirectory();
+    const String title = proc.reportTitle();
+    const auto def = dir.getChildFile (File::createLegalFileName (title + " - " + Time::getCurrentTime().formatted ("%d-%m-%Y %Hh%M")) + ".pdf");
+    chooser = std::make_unique<FileChooser> (String::fromUTF8 ("Enregistrer le rapport de séance"), def, "*.pdf");
+    chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting, [this, title] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (f == File()) return;
+        f = f.withFileExtension ("pdf");
+        const auto pdf = proc.buildReportPdf (title);
+        if (f.replaceWithData (pdf.getData(), pdf.getSize())) showStatus (String::fromUTF8 ("RAPPORT ENREGISTRÉ : ") + f.getFileName().toUpperCase());
+        else showStatus (String::fromUTF8 ("IMPOSSIBLE D'ÉCRIRE LE RAPPORT"));
+    });
+}
+
+void MasterMixEditor::loadMasterPdf()
+{
+    auto dir = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Nine Hands DSP").getChildFile ("MasterMix Rapports");
+    chooser = std::make_unique<FileChooser> (String::fromUTF8 ("Charger un master MasterMix (PDF)"), dir, "*.pdf");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& fc)
+    {
+        const auto f = fc.getResult();
+        if (f.existsAsFile()) openLoadDialog (f);
+    });
+}
+
+bool MasterMixEditor::isInterestedInFileDrag (const StringArray& files)
+{
+    return files.size() == 1 && File (files[0]).hasFileExtension ("pdf");
+}
+
+void MasterMixEditor::filesDropped (const StringArray& files, int, int)
+{
+    if (! files.isEmpty()) openLoadDialog (File (files[0]));
+}
+
+namespace
+{
+    // choix de ce qui est remis : tout, ou une sélection de modules et d'éléments
+    class LoadDialog : public Component
+    {
+    public:
+        LoadDialog (MasterMixEditor& e, ValueTree s, String name) : ed (e), save (std::move (s)), fileName (std::move (name))
+        {
+            for (int i = 0; i < MasterMixProcessor::kNumLoadGroups; ++i) { checked[i] = available (i); }
+        }
+        bool available (int i) const
+        {
+            if (i == 9) return save.getChildWithName ("OTHER").isValid();
+            if (i == 10) return File (save.getProperty ("reference").toString()).existsAsFile();
+            if (i == 11) return save.getProperty ("album").toString().isNotEmpty();
+            return true;
+        }
+        Rectangle<float> panel() const { const float s = ed.sc(); return Rectangle<float> (420 * s, 300 * s).withCentre (getLocalBounds().toFloat().getCentre()); }
+        Rectangle<float> box (int i) const
+        {
+            const auto p = panel(); const float s = ed.sc();
+            return { p.getX() + (20 + (i / 6) * 192) * s, p.getY() + (74 + (i % 6) * 26) * s, 184 * s, 22 * s };
+        }
+        Rectangle<float> button (int k) const { const auto p = panel(); const float s = ed.sc(); return { p.getX() + (20 + k * 130) * s, p.getBottom() - 42 * s, 120 * s, 26 * s }; }
+
+        void paint (Graphics& g) override
+        {
+            const float s = ed.sc();
+            g.fillAll (Colours::black.withAlpha (0.55f));
+            const auto p = panel();
+            g.setColour (Colour (0xff12161c)); g.fillRoundedRectangle (p, 10 * s);
+            g.setColour (MmUi::col::accent.withAlpha (0.6f)); g.drawRoundedRectangle (p.reduced (0.5f), 10 * s, 1.2f);
+            g.setColour (MmUi::col::text); g.setFont (ed.font (2, 13 * s));
+            g.drawText (String::fromUTF8 ("Charger un master"), p.withHeight (34 * s).reduced (20 * s, 0).translated (0, 10 * s), Justification::centredLeft, false);
+            g.setColour (MmUi::col::dim); g.setFont (ed.font (0, 8.4f * s));
+            const String ver = save.getProperty ("version").toString();
+            g.drawText (fileName + (ver.isNotEmpty() ? String::fromUTF8 ("   ·   MasterMix ") + ver : String()), p.withHeight (14 * s).reduced (20 * s, 0).translated (0, 42 * s), Justification::centredLeft, true);
+            for (int i = 0; i < MasterMixProcessor::kNumLoadGroups; ++i)
+            {
+                const auto b = box (i);
+                const bool av = available (i);
+                const auto cb = Rectangle<float> (12 * s, 12 * s).withCentre ({ b.getX() + 8 * s, b.getCentreY() });
+                g.setColour (av && checked[i] ? MmUi::col::accent : Colour (0xff2a313b)); g.fillRoundedRectangle (cb, 3 * s);
+                if (av && checked[i])
+                {
+                    Path t; t.startNewSubPath (cb.getX() + 2.8f * s, cb.getCentreY()); t.lineTo (cb.getX() + 5.2f * s, cb.getBottom() - 3 * s); t.lineTo (cb.getRight() - 2.5f * s, cb.getY() + 3 * s);
+                    g.setColour (Colours::white); g.strokePath (t, PathStrokeType (1.6f * s, PathStrokeType::curved, PathStrokeType::rounded));
+                }
+                g.setColour (av ? MmUi::col::text : MmUi::col::label); g.setFont (ed.font (1, 9 * s));
+                String n = String::fromUTF8 (MasterMixProcessor::loadGroupName (i));
+                if (i == 10 && ! av) n += String::fromUTF8 (" (fichier introuvable)");
+                if (i == 9 && ! av) n += String::fromUTF8 (" (un seul réglage)");
+                g.drawText (n, b.withTrimmedLeft (20 * s), Justification::centredLeft, true);
+            }
+            const char* bt[3] = { "Tout remettre", "Remettre la sélection", "Annuler" };
+            for (int k = 0; k < 3; ++k) MmUi::paintChip (g, button (k), String::fromUTF8 (bt[k]), k == 0, s, ed.font (1, 8.6f * s), ed.glow(), MmUi::col::accent);
+        }
+        void mouseDown (const MouseEvent& e) override
+        {
+            for (int i = 0; i < MasterMixProcessor::kNumLoadGroups; ++i)
+                if (box (i).contains (e.position) && available (i)) { checked[i] = ! checked[i]; repaint(); return; }
+            int mask = 0;
+            for (int i = 0; i < MasterMixProcessor::kNumLoadGroups; ++i) if (checked[i] && available (i)) mask |= 1 << i;
+            if (button (0).contains (e.position)) { int all = 0; for (int i = 0; i < MasterMixProcessor::kNumLoadGroups; ++i) if (available (i)) all |= 1 << i; done (all); return; }
+            if (button (1).contains (e.position)) { if (mask != 0) done (mask); return; }
+            if (button (2).contains (e.position) || ! panel().contains (e.position)) { close(); return; }
+        }
+    private:
+        void done (int mask)
+        {
+            ed.proc.applySave (save, mask, fileName);
+            ed.showStatus (String::fromUTF8 ("MASTER CHARGÉ : ") + fileName.toUpperCase());
+            close();
+        }
+        void close()
+        {
+            auto* edp = &ed;
+            MessageManager::callAsync ([edp, sp = Component::SafePointer<MasterMixEditor> (&ed)] { if (sp != nullptr) { sp->loadDialog.reset(); sp->repaint(); } });
+        }
+        MasterMixEditor& ed;
+        ValueTree save;
+        String fileName;
+        bool checked[MasterMixProcessor::kNumLoadGroups] {};
+    };
+}
+
+void MasterMixEditor::openLoadDialog (const File& pdf)
+{
+    String err;
+    const auto save = MasterMixProcessor::readSaveFromPdf (pdf, err);
+    if (! save.isValid()) { showStatus (err.toUpperCase()); return; }
+    loadDialog = std::make_unique<LoadDialog> (*this, save, pdf.getFileNameWithoutExtension());
+    addAndMakeVisible (*loadDialog);
+    loadDialog->setBounds (getLocalBounds());
+    loadDialog->toFront (true);
 }

@@ -6,7 +6,7 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(MasterMix VERSION 1.2.0)
+project(MasterMix VERSION 1.3.0)
 
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -34,7 +34,7 @@ juce_add_plugin(MasterMix
 
 # moteurs d'origine (QMix, LMix, CompMix, PreMix) : même code audio que les plugins seuls (tools/import_engines.py)
 target_sources(MasterMix PRIVATE
-  PluginProcessor.cpp PluginEditor.cpp Pages.cpp
+  PluginProcessor.cpp PluginEditor.cpp Pages.cpp Report.cpp
   engines/qmix/PluginProcessor.cpp engines/lmix/PluginProcessor.cpp
   engines/compmix/PluginProcessor.cpp engines/premix/PluginProcessor.cpp)
 

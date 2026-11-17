@@ -9,7 +9,7 @@ string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" MM_VER "${MM_PRJ}")
 juce_add_binary_data(MasterMixAssets SOURCES ${W}/logo/NineHandsLogoWhite.svg
   ${W}/fonts/Poppins-Regular.ttf ${W}/fonts/Poppins-Medium.ttf ${W}/fonts/Poppins-Bold.ttf ${W}/fonts/IBMPlexMono-SemiBold.ttf)
 juce_add_console_app(MasterMixRender PRODUCT_NAME "MasterMixRender")
-target_sources(MasterMixRender PRIVATE main.cpp ${W}/PluginProcessor.cpp ${W}/PluginEditor.cpp ${W}/Pages.cpp ${W}/WindowMinSize.cpp
+target_sources(MasterMixRender PRIVATE main.cpp ${W}/PluginProcessor.cpp ${W}/PluginEditor.cpp ${W}/Pages.cpp ${W}/Report.cpp ${W}/WindowMinSize.cpp
   ${W}/engines/qmix/PluginProcessor.cpp ${W}/engines/lmix/PluginProcessor.cpp ${W}/engines/compmix/PluginProcessor.cpp ${W}/engines/premix/PluginProcessor.cpp)
 target_include_directories(MasterMixRender PRIVATE ${W})
 target_compile_definitions(MasterMixRender PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_ALSA=0 JUCE_JACK=0
