@@ -145,9 +145,22 @@ public:
     void updateTrackProperties (const TrackProperties& p) override { if (p.name.has_value()) trackName = *p.name; }
     mm::MixReport outputReport;                              // dernier contrôle du master
 
-    //------------------------------------------------------------------ rapport de séance
-    juce::File exportReport (juce::String& error);
+    //------------------------------------------------------------------ rapport de séance (PDF) et sauvegarde du mastering cachée dans le PDF
+    juce::MemoryBlock buildReportPdf (const juce::String& title);   // Report.cpp
+    juce::String reportTitle() const { return trackName.isNotEmpty() ? trackName : presetName; }
     juce::StringArray appliedLog;                            // suggestions appliquées pendant la séance (heure, titre)
+    std::vector<mm::Suggestion> mixSuggestions;              // suggestions de l'analyse du mix, gardées après « Contrôler le master »
+    bool suggestionsAreMaster = false;
+    std::atomic<float> codecTpLast { -200.0f };              // dernière mesure après codec (pour le rapport)
+    std::atomic<int> codecLast { 0 };
+    juce::String refPath;                                    // fichier de la référence chargée
+    juce::String makeSaveXml();
+    static juce::ValueTree readSaveFromPdf (const juce::File& f, juce::String& error);
+    static constexpr int kNumLoadGroups = 12;                // 0..7 modules, 8 ordre, 9 A et B, 10 référence, 11 album
+    static const char* loadGroupName (int bit);
+    void applySave (const juce::ValueTree& save, int mask, const juce::String& fileName);
+    static float subValue (juce::AudioProcessor& p, const juce::String& id);
+    static juce::String paramLabelFr (const juce::String& id, const juce::String& fallback);
 
     //------------------------------------------------------------------ comparaisons A / B (réglages complets)
     std::atomic<int> abSlot { 0 };

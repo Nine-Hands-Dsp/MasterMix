@@ -323,9 +323,44 @@ int main (int argc, char** argv)
         }
         // rapport
         {
-            String err; const auto f = p.exportReport (err);
-            std::printf ("  rapport : %s (%d octets) %s\n", f.getFullPathName().toRawUTF8(), (int) f.getSize(), err.toRawUTF8());
-            if (f.existsAsFile()) f.copyFileTo (File (outDir).getChildFile ("rapport.html"));
+            // rapport PDF avec la sauvegarde du mastering, puis rechargement partiel et complet
+            p.trackName = "Titre 1 (ce master)";
+            const auto pdf = p.buildReportPdf (p.reportTitle());
+            const File f = File (outDir).getChildFile ("rapport.pdf");
+            f.replaceWithData (pdf.getData(), pdf.getSize());
+            std::printf ("  rapport PDF : %d octets (suggestions du mix gardées : %d, liste du master : %d)\n", (int) pdf.getSize(), (int) p.mixSuggestions.size(), (int) p.suggestionsAreMaster);
+            String err;
+            const auto save = MasterMixProcessor::readSaveFromPdf (f, err);
+            const float gLim = p.pv ("lim_gain"), air = p.pv ("tone_air");
+            p.setParam ("lim_gain", gLim - 6.0f); p.setParam ("tone_air", air + 2.0f);
+            p.applySave (save, 1 << 7, "rapport");          // limiteur seulement
+            std::printf ("  rechargement du limiteur seul : gain %.1f (attendu %.1f), air %.1f (inchangé, attendu %.1f) %s\n", p.pv ("lim_gain"), gLim, p.pv ("tone_air"), air + 2.0f, err.toRawUTF8());
+            p.applySave (save, (1 << 12) - 1, "rapport");   // tout
+            std::printf ("  rechargement complet : air %.1f (attendu %.1f)\n", p.pv ("tone_air"), air);
+            // données brutes pour les maquettes de rapport
+            auto rep = [] (const mm::MixReport& r)
+            {
+                auto* o = new DynamicObject();
+                o->setProperty ("valid", r.valid); o->setProperty ("I", r.integrated); o->setProperty ("tp", r.tp); o->setProperty ("plr", r.plr); o->setProperty ("lra", r.lra);
+                o->setProperty ("slope", r.slope); o->setProperty ("trans", r.transient); o->setProperty ("corr", r.corr); o->setProperty ("lowCorr", r.lowCorr); o->setProperty ("side", r.sideDb);
+                o->setProperty ("limAvg", r.limGrAvg); o->setProperty ("limMax", r.limGrMax);
+                Array<var> lt, hz, z; for (int b = 0; b < mm::MixReport::kBands; ++b) { lt.add ((double) r.ltas[(size_t) b]); hz.add (mm::MixReport::bandHz (b)); }
+                for (auto v : r.zoneDev) z.add ((double) v);
+                o->setProperty ("ltas", lt); o->setProperty ("hz", hz); o->setProperty ("zones", z);
+                return var (o);
+            };
+            auto* root = new DynamicObject();
+            root->setProperty ("in", rep (p.analyzer.inputReport)); root->setProperty ("out", rep (p.outputReport)); root->setProperty ("ref", rep (p.refReport));
+            Array<var> sg; for (auto& x : p.suggestions) { auto* o = new DynamicObject(); o->setProperty ("t", x.title); o->setProperty ("d", x.detail); o->setProperty ("a", x.applied); o->setProperty ("s", x.severity); sg.add (var (o)); }
+            root->setProperty ("sugg", sg);
+            Array<var> bands;
+            for (int b = 0; b < qmix::kNumBands; ++b) { const auto v = p.eq.bandValues (b); if (! v.used) continue; auto* o = new DynamicObject(); o->setProperty ("type", v.type); o->setProperty ("f", v.freq); o->setProperty ("g", v.gain); o->setProperty ("q", v.q); o->setProperty ("place", v.place); o->setProperty ("dyn", v.dyn); o->setProperty ("thr", v.thresh); o->setProperty ("rng", v.range); bands.add (var (o)); }
+            root->setProperty ("bands", bands);
+            Array<var> prm;
+            for (auto* q : p.getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (q)) { if (rp->paramID.startsWith ("mon_")) continue; auto* o = new DynamicObject(); o->setProperty ("id", rp->paramID); o->setProperty ("n", rp->getName (64)); o->setProperty ("v", rp->getCurrentValueAsText() + " " + rp->getLabel()); prm.add (var (o)); }
+            root->setProperty ("params", prm);
+            root->setProperty ("log", p.appliedLog.joinIntoString ("\n"));
+            File (outDir).getChildFile ("report_data.json").replaceWithText (JSON::toString (var (root)));
         }
     }
 
@@ -369,6 +404,15 @@ int main (int argc, char** argv)
                 if (size == 960) break;
             }
         }
+    }
+    // fenêtre « Charger un master » ouverte sur le PDF produit plus haut
+    {
+        std::unique_ptr<MasterMixEditor> ed (dynamic_cast<MasterMixEditor*> (p.createEditor()));
+        ed->setSize (1600, 900);
+        ed->openLoadDialog (File (outDir).getChildFile ("rapport.pdf"));
+        for (int k = 0; k < 4; ++k) ed->timerCallback();
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+        File fl (outDir + "/mm_1600_load.png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os);
     }
     std::printf ("ok\n");
     return 0;
