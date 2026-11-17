@@ -242,7 +242,7 @@ f += bullets(["Sont automatisables : Power, les interrupteurs des modules, l'ent
               "<b>MIDI Learn</b> : clic droit sur un potard, un bouton ou une tuile &gt; <b>MIDI Learn</b>, puis bougez la commande MIDI. <b>Clear MIDI</b> retire l'assignation ; clic droit sur le fond &gt; MIDI &gt; <b>Clear all MIDI</b> les retire toutes. Aucun CC n'est assigné par défaut."])
 f.append(P("9. Fenêtre, ligne d'état et presets", "h1"))
 f += bullets(["La fenêtre s'ouvre à la taille par défaut (<b>60 %</b>) et ne peut pas être réduite en dessous. Clic droit sur le fond &gt; <b>Plugin size</b> : 60 %, 75 % ou 100 % ; le coin en bas à droite agrandit jusqu'à 150 %. <b>Glow intensity</b> : 25 à 100 %.",
-              "La barre de presets et la <b>ligne d'état</b> partagent la même pastille : pendant un réglage, la valeur s'y affiche, puis la barre de presets revient 2,5 s après.",
+              "La barre de presets et la <b>ligne d'état</b> partagent la même pastille : pendant un réglage, la valeur s'y affiche, puis la barre de presets revient 2,5 s après. Chaque potard affiche aussi sa valeur dans une pastille au bout de son anneau lumineux : elle apparaît dès qu'on clique sur le potard ou qu'il tourne (souris, molette, automation, MIDI), puis s'efface en fondu 2,5 s après.",
               "Presets : <b>Neutre</b> remet tout à zéro ; <b>Save preset...</b> et <b>Load preset...</b> enregistrent et rechargent tous les réglages (fichiers .mmxpreset, dossier Documents/Nine Hands DSP/MasterMix Presets) ; les flèches parcourent vos presets. MasterMix n'a pas de presets de genre : l'assistant part de votre mix.",
               "Clic droit sur le fond : Presets, Linear phase quality, Reference, Reset loudness meters, MIDI, Plugin size, Glow intensity."])
 
