@@ -178,6 +178,7 @@ public:
 
     void showStatus (const juce::String& s);
     void loadReferenceFile() { loadReference(); }
+    void openInfoDialog();                                 // fiche : n°, titre, artiste, album, label, ingénieur, puis enregistrement
     void saveReportPdf();                                  // rapport + sauvegarde du mastering, fenêtre « Enregistrer sous »
     void loadMasterPdf();                                  // choisir un PDF de MasterMix puis ce qu'il faut remettre
     void openLoadDialog (const juce::File& pdf);

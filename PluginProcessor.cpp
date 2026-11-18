@@ -962,6 +962,8 @@ void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
     t.setProperty ("midiMap", mm.joinIntoString (";"), nullptr);
     t.setProperty ("album", albumName, nullptr);
     t.setProperty ("trackId", trackId, nullptr);
+    t.setProperty ("infoTitle", info.title, nullptr); t.setProperty ("infoArtist", info.artist, nullptr);
+    t.setProperty ("infoLabel", info.label, nullptr); t.setProperty ("infoEngineer", info.engineer, nullptr);
     if (auto xml = t.createXml()) copyXmlToBinary (*xml, dest);
 }
 
@@ -986,6 +988,8 @@ void MasterMixProcessor::setStateInformation (const void* data, int size)
     selectedModule = jlimit (0, (int) numModules - 1, (int) t.getProperty ("selected", (int) mEq));
     albumName = t.getProperty ("album", albumName).toString();
     if (t.getProperty ("trackId").toString().isNotEmpty()) trackId = t.getProperty ("trackId").toString();
+    info.title = t.getProperty ("infoTitle").toString(); info.artist = t.getProperty ("infoArtist").toString();
+    info.label = t.getProperty ("infoLabel").toString(); info.engineer = t.getProperty ("infoEngineer").toString();
     for (auto& x : ccMap) x = -1;
     for (auto& e : StringArray::fromTokens (t.getProperty ("midiMap").toString(), ";", ""))
     {
@@ -1280,3 +1284,14 @@ std::vector<mm::Suggestion> MasterMixProcessor::albumAdvice (const std::vector<A
     return out;
 }
 
+
+//==============================================================================
+static File engineerFile()
+{
+    return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Nine Hands DSP").getChildFile ("MasterMix Rapports").getChildFile (".ingenieur.txt");
+}
+String MasterMixProcessor::savedEngineer() { return engineerFile().loadFileAsString().trim(); }
+void MasterMixProcessor::setSavedEngineer (const String& n)
+{
+    auto f = engineerFile(); f.getParentDirectory().createDirectory(); f.replaceWithText (n.trim());
+}

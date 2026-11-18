@@ -1300,6 +1300,107 @@ namespace
     };
 }
 
+namespace
+{
+    // informations de la fiche de master, à remplir avant l'enregistrement du PDF
+    class InfoDialog : public Component
+    {
+    public:
+        explicit InfoDialog (MasterMixEditor& e) : ed (e)
+        {
+            auto& i = ed.proc.info;
+            const String num = "MM-" + Time::getCurrentTime().formatted ("%Y%m%d-%H%M");
+            const String val[kN] = { num, ed.proc.reportTitle(), i.artist, ed.proc.albumName == String::fromUTF8 ("Album") ? String() : ed.proc.albumName,
+                                     i.label, i.engineer.isNotEmpty() ? i.engineer : MasterMixProcessor::savedEngineer() };
+            for (int k = 0; k < kN; ++k)
+            {
+                auto& t = field[k];
+                t.setText (val[k], false);
+                t.setColour (TextEditor::backgroundColourId, Colour (0xff1b2029));
+                t.setColour (TextEditor::outlineColourId, Colour (0xff2a313b));
+                t.setColour (TextEditor::focusedOutlineColourId, MmUi::col::accent);
+                t.setColour (TextEditor::textColourId, MmUi::col::text);
+                t.setColour (TextEditor::highlightColourId, MmUi::col::accent.withAlpha (0.35f));
+                t.setColour (CaretComponent::caretColourId, MmUi::col::accent);
+                t.setTextToShowWhenEmpty (String::fromUTF8 (hint[k]), MmUi::col::label);
+                t.onReturnKey = [this] { done(); };
+                t.onEscapeKey = [this] { close(); };
+                addAndMakeVisible (t);
+            }
+        }
+        Rectangle<float> panel() const { const float s = ed.sc(); return Rectangle<float> (460 * s, 352 * s).withCentre (getLocalBounds().toFloat().getCentre()); }
+        Rectangle<float> row (int k) const
+        {
+            const auto p = panel(); const float s = ed.sc();
+            return { p.getX() + 20 * s, p.getY() + (76 + k * 38) * s, p.getWidth() - 40 * s, 30 * s };
+        }
+        Rectangle<float> button (int k) const { const auto p = panel(); const float s = ed.sc(); return { p.getRight() - (20 + (2 - k) * 150 - 10) * s, p.getBottom() - 42 * s, 140 * s, 26 * s }; }
+        void resized() override
+        {
+            const float s = ed.sc();
+            for (int k = 0; k < kN; ++k)
+            {
+                field[k].setBounds (row (k).withTrimmedLeft (150 * s).toNearestInt());
+                field[k].setFont (ed.font (1, 10.5f * s));
+                field[k].setIndents ((int) (8 * s), (int) (8 * s));
+                field[k].applyFontToAllText (ed.font (1, 10.5f * s));
+            }
+        }
+        void paint (Graphics& g) override
+        {
+            const float s = ed.sc();
+            g.fillAll (Colours::black.withAlpha (0.55f));
+            const auto p = panel();
+            g.setColour (Colour (0xff12161c)); g.fillRoundedRectangle (p, 10 * s);
+            g.setColour (MmUi::col::accent.withAlpha (0.6f)); g.drawRoundedRectangle (p.reduced (0.5f), 10 * s, 1.2f);
+            g.setColour (MmUi::col::text); g.setFont (ed.font (2, 13 * s));
+            g.drawText (String::fromUTF8 ("Fiche de master"), p.withHeight (34 * s).reduced (20 * s, 0).translated (0, 10 * s), Justification::centredLeft, false);
+            g.setColour (MmUi::col::dim); g.setFont (ed.font (0, 8.4f * s));
+            g.drawText (String::fromUTF8 ("Ces informations figurent sur la fiche PDF. Le nom de l'ingénieur est gardé pour les prochaines fiches."),
+                        p.withHeight (14 * s).reduced (20 * s, 0).translated (0, 42 * s), Justification::centredLeft, true);
+            for (int k = 0; k < kN; ++k)
+            {
+                g.setColour (MmUi::col::label); g.setFont (ed.font (1, 8.6f * s));
+                g.drawText (String::fromUTF8 (label[k]).toUpperCase(), row (k).withWidth (140 * s), Justification::centredLeft, false);
+            }
+            MmUi::paintChip (g, button (0), String::fromUTF8 ("Annuler"), false, s, ed.font (1, 8.6f * s), ed.glow(), MmUi::col::accent);
+            MmUi::paintChip (g, button (1), String::fromUTF8 ("Enregistrer le PDF…"), true, s, ed.font (1, 8.6f * s), ed.glow(), MmUi::col::accent);
+        }
+        void mouseDown (const MouseEvent& e) override
+        {
+            if (button (1).contains (e.position)) { done(); return; }
+            if (button (0).contains (e.position) || ! panel().contains (e.position)) close();
+        }
+    private:
+        static constexpr int kN = 6;
+        static constexpr const char* label[kN] = { "N° de fiche", "Titre", "Artiste", "Album", "Label", "Ingénieur de mastering" };
+        static constexpr const char* hint[kN]  = { "", "Titre du morceau", "Nom de l'artiste ou du groupe", "Album, EP ou single", "Label ou autoproduction", "Votre nom" };
+        void done()
+        {
+            auto& i = ed.proc.info;
+            i.number = field[0].getText().trim(); i.title = field[1].getText().trim(); i.artist = field[2].getText().trim();
+            i.album = field[3].getText().trim(); i.label = field[4].getText().trim(); i.engineer = field[5].getText().trim();
+            if (i.engineer.isNotEmpty()) MasterMixProcessor::setSavedEngineer (i.engineer);
+            auto* edp = &ed;
+            MessageManager::callAsync ([edp, sp = Component::SafePointer<MasterMixEditor> (&ed)] { if (sp != nullptr) { sp->loadDialog.reset(); sp->repaint(); edp->saveReportPdf(); } });
+        }
+        void close()
+        {
+            MessageManager::callAsync ([sp = Component::SafePointer<MasterMixEditor> (&ed)] { if (sp != nullptr) { sp->loadDialog.reset(); sp->repaint(); } });
+        }
+        MasterMixEditor& ed;
+        TextEditor field[kN];
+    };
+}
+
+void MasterMixEditor::openInfoDialog()
+{
+    loadDialog = std::make_unique<InfoDialog> (*this);
+    addAndMakeVisible (*loadDialog);
+    loadDialog->setBounds (getLocalBounds());
+    loadDialog->toFront (true);
+}
+
 void MasterMixEditor::openLoadDialog (const File& pdf)
 {
     String err;

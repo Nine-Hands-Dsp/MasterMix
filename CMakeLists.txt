@@ -6,7 +6,7 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(MasterMix VERSION 1.3.0)
+project(MasterMix VERSION 1.4.0)
 
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -16,7 +16,7 @@ FetchContent_Declare(JUCE
 FetchContent_MakeAvailable(JUCE)
 
 juce_add_binary_data(MasterMixAssets SOURCES
-  logo/NineHandsLogoWhite.svg
+  logo/NineHandsLogoWhite.svg logo/NineHandsLogoBlack.svg
   fonts/Poppins-Regular.ttf fonts/Poppins-Medium.ttf fonts/Poppins-Bold.ttf fonts/IBMPlexMono-SemiBold.ttf)
 
 juce_add_plugin(MasterMix

@@ -6,7 +6,7 @@ add_subdirectory(${JUCE_DIR} JUCE)
 set(W ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 file(STRINGS ${W}/CMakeLists.txt MM_PRJ REGEX "^project\\(MasterMix VERSION")
 string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" MM_VER "${MM_PRJ}")
-juce_add_binary_data(MasterMixAssets SOURCES ${W}/logo/NineHandsLogoWhite.svg
+juce_add_binary_data(MasterMixAssets SOURCES ${W}/logo/NineHandsLogoWhite.svg ${W}/logo/NineHandsLogoBlack.svg
   ${W}/fonts/Poppins-Regular.ttf ${W}/fonts/Poppins-Medium.ttf ${W}/fonts/Poppins-Bold.ttf ${W}/fonts/IBMPlexMono-SemiBold.ttf)
 juce_add_console_app(MasterMixRender PRODUCT_NAME "MasterMixRender")
 target_sources(MasterMixRender PRIVATE main.cpp ${W}/PluginProcessor.cpp ${W}/PluginEditor.cpp ${W}/Pages.cpp ${W}/Report.cpp ${W}/WindowMinSize.cpp
