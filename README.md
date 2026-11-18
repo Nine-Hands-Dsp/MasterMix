@@ -42,7 +42,7 @@ Aucun preset, aucune courbe de genre : l'assistant écoute **ce** mix (pendant l
 - **Référence comparée** : la référence est analysée comme un mix, son spectre se superpose à celui du master, avec des pistes chiffrées pour s'en rapprocher.
 - **Mode album** : chaque titre (dans son propre MasterMix) s'ajoute à un album partagé ; sonie et couleur s'alignent sur les autres titres.
 - **Annuler et historique** : chaque application, passage A / B ou preset mémorise l'état complet ; retour en arrière à tout moment.
-- **Rapport de séance en PDF** : mesures avant / après, spectre, suggestions, journal et tous les réglages retenus ; le PDF contient aussi la sauvegarde du mastering, rechargeable en entier ou module par module.
+- **Fiche de master en PDF** : n° de fiche, titre, artiste, album, label et ingénieur saisis avant l'enregistrement ; mesures avant / après, spectre, suggestions appliquées ou non, journal, tous les réglages retenus et zones de signature ; le PDF contient aussi la sauvegarde du mastering, rechargeable en entier ou module par module.
 
 ## Écoute
 

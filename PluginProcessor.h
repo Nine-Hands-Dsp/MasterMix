@@ -147,7 +147,12 @@ public:
 
     //------------------------------------------------------------------ rapport de séance (PDF) et sauvegarde du mastering cachée dans le PDF
     juce::MemoryBlock buildReportPdf (const juce::String& title);   // Report.cpp
-    juce::String reportTitle() const { return trackName.isNotEmpty() ? trackName : presetName; }
+    juce::String reportTitle() const { return info.title.isNotEmpty() ? info.title : trackName.isNotEmpty() ? trackName : presetName; }
+    // informations de la fiche de master, saisies avant l'enregistrement du PDF
+    struct ReportInfo { juce::String number, title, artist, album, label, engineer; };
+    ReportInfo info;                                                  // titre, artiste, label : par instance (projet)
+    static juce::String savedEngineer();                              // nom de l'ingénieur : mémorisé pour toutes les séances
+    static void setSavedEngineer (const juce::String&);
     juce::StringArray appliedLog;                            // suggestions appliquées pendant la séance (heure, titre)
     std::vector<mm::Suggestion> mixSuggestions;              // suggestions de l'analyse du mix, gardées après « Contrôler le master »
     bool suggestionsAreMaster = false;

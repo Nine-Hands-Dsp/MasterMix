@@ -588,7 +588,7 @@ public:
         MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Rapport de séance"), String::fromUTF8 ("PDF avec la sauvegarde du mastering"));
         m.addItem (1, String::fromUTF8 ("Enregistrer le rapport (PDF)…"));
         m.addItem (2, String::fromUTF8 ("Charger un master (PDF)…"));
-        m.showMenuAsync (ed.menuAt(), [this] (int r) { if (r == 1) ed.saveReportPdf(); else if (r == 2) ed.loadMasterPdf(); });
+        m.showMenuAsync (ed.menuAt(), [this] (int r) { if (r == 1) ed.openInfoDialog(); else if (r == 2) ed.loadMasterPdf(); });
     }
 
     void toggleCapture (bool output)

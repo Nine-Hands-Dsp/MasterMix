@@ -325,6 +325,7 @@ int main (int argc, char** argv)
         {
             // rapport PDF avec la sauvegarde du mastering, puis rechargement partiel et complet
             p.trackName = "Titre 1 (ce master)";
+            p.info.artist = "Les Ondes Basses"; p.info.label = "Label Exemple"; p.info.engineer = "Marc Durand";
             const auto pdf = p.buildReportPdf (p.reportTitle());
             const File f = File (outDir).getChildFile ("rapport.pdf");
             f.replaceWithData (pdf.getData(), pdf.getSize());
@@ -413,6 +414,16 @@ int main (int argc, char** argv)
         for (int k = 0; k < 4; ++k) ed->timerCallback();
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
         File fl (outDir + "/mm_1600_load.png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os);
+    }
+    // fenêtre « Fiche de master » avant l'enregistrement du PDF
+    {
+        p.info.artist = "Les Ondes Basses"; p.info.label = "Label Exemple"; p.info.engineer = "Marc Durand";
+        std::unique_ptr<MasterMixEditor> ed (dynamic_cast<MasterMixEditor*> (p.createEditor()));
+        ed->setSize (1600, 900);
+        ed->openInfoDialog();
+        for (int k = 0; k < 4; ++k) ed->timerCallback();
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+        File fl (outDir + "/mm_1600_info.png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os);
     }
     std::printf ("ok\n");
     return 0;
