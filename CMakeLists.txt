@@ -6,14 +6,20 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(MasterMix VERSION 1.4.4)
+project(MasterMix VERSION 1.5.0)
 
-include(FetchContent)
-FetchContent_Declare(JUCE
-  GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-  GIT_TAG 8.0.15
-  GIT_SHALLOW ON)
-FetchContent_MakeAvailable(JUCE)
+# JUCE 8.0.15, sans git : -DJUCE_DIR=<dossier>, ou un dossier JUCE/ à côté de ce fichier, sinon l'archive zip officielle
+if(JUCE_DIR AND EXISTS "${JUCE_DIR}/CMakeLists.txt")
+  add_subdirectory("${JUCE_DIR}" JUCE)
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/JUCE" JUCE)
+else()
+  include(FetchContent)
+  FetchContent_Declare(JUCE
+    URL https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.15.zip
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(JUCE)
+endif()
 
 juce_add_binary_data(MasterMixAssets SOURCES
   logo/NineHandsLogoWhite.svg logo/NineHandsLogoBlack.svg

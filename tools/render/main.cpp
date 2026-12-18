@@ -66,6 +66,36 @@ static void printSuggestions (MasterMixProcessor& p)
         std::printf ("   [%d] %s\n       %s\n", s.severity, s.title.toRawUTF8(), s.detail.toRawUTF8());
 }
 
+// précision du plan de volume : sonie annoncée par l'assistant et sonie réellement obtenue après « Tout appliquer »
+static void planCheck (const char* name, double fs, std::function<void (float&, float&)> shape)
+{
+    MasterMixProcessor q;
+    q.prepareToPlay (fs, 512);
+    MessageManager::getInstance()->runDispatchLoopUntil (100);
+    auto feed = [&] (TestMix& tm, double seconds)
+    {
+        AudioBuffer<float> buf (2, 512); MidiBuffer midi;
+        for (int k = 0; k < (int) (seconds * fs / 512); ++k)
+        {
+            for (int i = 0; i < 512; ++i) { float l, r; tm.next (l, r); shape (l, r); buf.setSample (0, i, l); buf.setSample (1, i, r); }
+            q.processBlock (buf, midi);
+            if ((k & 63) == 0) MessageManager::getInstance()->runDispatchLoopUntil (1);
+        }
+    };
+    TestMix tm (fs);
+    q.startAnalysis (false); feed (tm, 30.0); q.finishAnalysis(); waitAnalysis (q);
+    const double inI = q.analyzer.report.integrated, inPlr = q.analyzer.report.plr;
+    q.applyAll();
+    MessageManager::getInstance()->runDispatchLoopUntil (300);
+    const double pred = q.predictChainDb();
+    TestMix t2 (fs); feed (t2, 4.0);
+    q.resetMeters = true; q.startAnalysis (true); feed (t2, 30.0); q.finishAnalysis(); waitAnalysis (q);
+    const auto& r = q.analyzer.report;
+    std::printf ("  %-26s mix %.1f LUFS (PLR %.1f)  plan %.1f LUFS  master %.1f LUFS  écart %+.1f dB  PLR %.1f  limiteur %.1f dB  style %s\n",
+                 name, inI, inPlr, q.targetLufs, r.integrated, r.integrated - q.targetLufs, r.plr, r.limGrAvg, lmix::styleName ((int) q.pv ("lim_style")));
+    juce::ignoreUnused (pred);
+}
+
 int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI gui;
@@ -75,6 +105,175 @@ int main (int argc, char** argv)
     MasterMixProcessor p;
     p.prepareToPlay (fs, 512);
     MessageManager::getInstance()->runDispatchLoopUntil (200);
+
+    //------------------------------------------------------------------ 0. charge processeur (argument « bench ») : temps de calcul par configuration
+    if (argc > 2 && String (argv[2]) == "bench")
+    {
+        const int B = 512, NB = (int) (22.0 * fs / B);
+        AudioBuffer<float> src (2, B * NB);
+        { TestMix tm (fs); for (int i = 0; i < B * NB; ++i) { float l, r; tm.next (l, r); src.setSample (0, i, l); src.setSample (1, i, r); } }
+        auto bench = [&] (const char* what)
+        {
+            MessageManager::getInstance()->runDispatchLoopUntil (300);
+            AudioBuffer<float> buf (2, B); MidiBuffer midi;
+            double ms = 0;
+            for (int k = 0; k < NB; ++k)
+            {
+                buf.copyFrom (0, 0, src, 0, k * B, B); buf.copyFrom (1, 0, src, 1, k * B, B);
+                const double t0 = Time::getMillisecondCounterHiRes();
+                p.processBlock (buf, midi);
+                if (k * B >= 2 * (int) fs) ms += Time::getMillisecondCounterHiRes() - t0;
+                if ((k & 63) == 0) MessageManager::getInstance()->runDispatchLoopUntil (1);
+            }
+            std::printf ("  %-44s %6.2f %% d'un coeur\n", what, ms / 200.0);
+        };
+        std::printf ("CHARGE PROCESSEUR (48 kHz, blocs de 512)\n");
+        p.loadFactoryPreset (0); bench ("neutre (reglages d'usine)");
+        p.setParam ("con_on", 0); p.setParam ("comp_on", 0); p.setParam ("lim_on", 0); p.setParam ("st_on", 0); p.setParam ("eq_on", 0);
+        bench ("tous modules coupes");
+        p.setParam ("con_on", 1); bench ("+ console"); p.setParam ("con_on", 0);
+        p.setParam ("eq_on", 1); bench ("+ EQ (phase lineaire)"); p.setParam ("eq_on", 0);
+        p.setParam ("comp_on", 1); bench ("+ comp (opto + transfo)"); p.setParam ("comp_on", 0);
+        p.setParam ("mb_on", 1); bench ("+ multibande"); p.setParam ("mb_on", 0);
+        p.setParam ("sat_on", 1); bench ("+ bande"); p.setParam ("sat_on", 0);
+        p.setParam ("lim_on", 1); bench ("+ limiteur 4x");
+        p.setSubParam (p.lim, "os", 3.0f); bench ("+ limiteur 8x"); p.setParam ("lim_on", 0);
+        p.setParam ("con_on", 1); p.setParam ("comp_on", 1); p.setParam ("lim_on", 1); p.setParam ("st_on", 1); p.setParam ("eq_on", 1); p.setParam ("mb_on", 1); p.setParam ("sat_on", 1);
+        p.setParam ("vca_on", 1); p.setParam ("comp_type", 1);
+        bench ("tout actif (Vari-Mu, VCA, bande, 8x)");
+        return 0;
+    }
+
+    if (argc > 2 && String (argv[2]) == "plan")
+    {
+        std::printf ("PLAN DE VOLUME (sonie annoncée / obtenue)\n");
+        planCheck ("mix de test (percussif)", fs, [] (float&, float&) {});
+        planCheck ("même mix, 8 dB plus bas", fs, [] (float& l, float& r) { l *= 0.4f; r *= 0.4f; });
+        planCheck ("mix dense (déjà compressé)", fs, [] (float& l, float& r) { l = 0.5f * std::tanh (3.0f * l); r = 0.5f * std::tanh (3.0f * r); });
+        planCheck ("mix très dense", fs, [] (float& l, float& r) { l = 0.35f * std::tanh (8.0f * l); r = 0.35f * std::tanh (8.0f * r); });
+        planCheck ("mix de test, 96 kHz", 96000.0, [] (float&, float&) {});
+        return 0;
+    }
+
+    //------------------------------------------------------------------ 0 bis. sûreté du moteur (argument « safe »)
+    if (argc > 2 && String (argv[2]) == "safe")
+    {
+        std::printf ("SÛRETÉ DU MOTEUR\n");
+        auto pump = [] (int ms) { MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+        const double w1 = 2.0 * MathConstants<double>::pi * 997.0 / fs, w2 = 2.0 * MathConstants<double>::pi * 61.0 / fs;
+        int64 ph = 0;
+        auto sineBlock = [&] (AudioBuffer<float>& b) { for (int i = 0; i < b.getNumSamples(); ++i, ++ph) { const float v = (float) (0.2 * std::sin (w1 * ph) + 0.2 * std::sin (w2 * ph)); b.setSample (0, i, v); b.setSample (1, i, v * 0.8f); } };
+        // 1. tout coupé : la sortie est l'entrée retardée, au bit près
+        {
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+            for (auto* id : { "con_on", "eq_on", "comp_on", "mb_on", "st_on", "sat_on", "lim_on" }) q.setParam (id, 0);
+            pump (300);
+            std::vector<float> in, out; AudioBuffer<float> b (2, 512); MidiBuffer midi;
+            for (int k = 0; k < 800; ++k) { sineBlock (b); for (int i = 0; i < 512; ++i) in.push_back (b.getSample (0, i)); q.processBlock (b, midi); for (int i = 0; i < 512; ++i) out.push_back (b.getSample (0, i)); if ((k & 31) == 0) pump (1); }
+            const int lat = q.getLatencySamples(); double mx = 0; int diff = 0;
+            for (size_t i = in.size() / 2; i < in.size(); ++i) { const double d = std::abs ((double) out[i] - (double) in[i - (size_t) lat]); mx = jmax (mx, d); diff += d != 0.0 ? 1 : 0; }
+            std::printf ("  tous modules coupés : %d échantillons différents de l'entrée retardée (écart maximal %.1f dBFS) %s\n", diff, mm::gainToDb (mx + 1e-30), diff == 0 ? "OK, au bit près" : "ÉCART");
+        }
+        // 2. coupure / remise en route des modules : aucun clic (saut maximal entre deux échantillons, comparé au régime établi)
+        {
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+            q.setParam ("lim_on", 0); q.setParam ("sat_on", 1); q.setParam ("mb_on", 1); q.setParam ("vca_on", 1); pump (300);
+            AudioBuffer<float> b (2, 512); MidiBuffer midi; ph = 0;
+            float prev = 0, prev2 = 0; double worst = 0, steady = 0;
+            auto runBlocks = [&] (int nb, double& acc)
+            {
+                for (int k = 0; k < nb; ++k)
+                {
+                    sineBlock (b); q.processBlock (b, midi);
+                    for (int i = 0; i < 512; ++i) { const float v = b.getSample (0, i); acc = jmax (acc, (double) std::abs (v - 2.0f * prev + prev2)); prev2 = prev; prev = v; }
+                    if ((k & 15) == 0) pump (1);
+                }
+            };
+            double dump = 0; runBlocks (400, dump); runBlocks (200, steady);
+            const char* ids[] = { "con_on", "comp_on", "mb_on", "sat_on", "eq_on", "st_on" };
+            for (int rep = 0; rep < 3; ++rep)
+                for (auto* id : ids)
+                {
+                    const int wait = rep == 0 ? 300 : rep == 1 ? 30 : 7;      // coupure longue (moteur arrêté), courte, très courte
+                    double w0 = 0, w1b = 0;
+                    q.setParam (id, 0); pump (40); runBlocks (wait, w0);
+                    q.setParam (id, 1); pump (40); runBlocks (wait, w1b);
+                    if (std::getenv ("MM_DBG")) std::printf ("     %s  %3d blocs : coupure %.1f dB, remise en route %.1f dB\n", id, wait, mm::gainToDb (w0 + 1e-30), mm::gainToDb (w1b + 1e-30));
+                    worst = jmax (worst, w0, w1b);
+                }
+            std::printf ("  coupure / remise en route (6 modules, 3 durées) : courbure maximale %.1f dB, régime établi %.1f dB %s\n",
+                         mm::gainToDb (worst + 1e-30), mm::gainToDb (steady + 1e-30), worst < steady * 4.0 ? "OK, aucun clic" : "CLIC");
+        }
+        // 3. export hors temps réel : les écoutes de contrôle ne passent pas dans le fichier
+        {
+            auto render = [&] (bool offline, bool listen)
+            {
+                MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+                if (listen) { q.setParam ("mon_listen", 1); q.setParam ("mon_match", 1); q.setParam ("mon_delta", 1); q.soloModule = MasterMixProcessor::mEq; q.codecMode = 1; }
+                q.setNonRealtime (offline); pump (200);
+                TestMix tm (fs); std::vector<float> y; AudioBuffer<float> b (2, 512); MidiBuffer midi;
+                for (int k = 0; k < 600; ++k) { for (int i = 0; i < 512; ++i) { float l, r; tm.next (l, r); b.setSample (0, i, l * 0.5f); b.setSample (1, i, r * 0.5f); } q.processBlock (b, midi); for (int i = 0; i < 512; ++i) { y.push_back (b.getSample (0, i)); y.push_back (b.getSample (1, i)); } if ((k & 31) == 0) pump (1); }
+                return y;
+            };
+            const auto ref = render (true, false), off = render (true, true), live = render (false, true);
+            double dOff = 0, dLive = 0;
+            for (size_t i = ref.size() / 2; i < ref.size(); ++i) { dOff = jmax (dOff, (double) std::abs (ref[i] - off[i])); dLive = jmax (dLive, (double) std::abs (ref[i] - live[i])); }
+            std::printf ("  export avec Mono + Niveau égal + Delta + Solo + Codec restés allumés : écart avec l'export propre %.1f dBFS %s (en lecture, ces écoutes changent bien le son : %.1f dBFS)\n",
+                         mm::gainToDb (dOff + 1e-30), dOff < 1.0e-6 ? "OK, identique" : "ÉCART", mm::gainToDb (dLive + 1e-30));
+        }
+        // 4. annulation : Power et les écoutes restent en place ; ouverture d'un projet : écoutes au neutre
+        {
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+            q.pushHistory ("test"); q.setParam ("mon_match", 1); q.setParam ("mon_listen", 1); q.setParam ("in_gain", -3.0f); pump (50);
+            q.undo(); pump (50);
+            std::printf ("  annulation : gain d'entrée %.1f (attendu 0.0), niveau égal %d, écoute mono %d (attendus 1, 1)\n", q.pv ("in_gain"), (int) q.pv ("mon_match"), (int) q.pv ("mon_listen"));
+            q.setParam ("power", 0); MemoryBlock mb; q.getStateInformation (mb);
+            MasterMixProcessor q2; q2.prepareToPlay (fs, 512); q2.setStateInformation (mb.getData(), (int) mb.getSize()); pump (50);
+            std::printf ("  ouverture du projet : Power %d (attendu 0, comme enregistré), niveau égal %d, écoute mono %d (attendus 0, 0)\n", (int) q2.pv ("power"), (int) q2.pv ("mon_match"), (int) q2.pv ("mon_listen"));
+        }
+        // 5. référence à 44,1 kHz dans un projet à 48 kHz : sonie et haut du spectre conservés ; elle revient avec le projet
+        {
+            File wav ("/tmp/mm_ref441.wav"); wav.deleteFile();
+            {
+                WavAudioFormat fmt;
+                std::unique_ptr<AudioFormatWriter> w (fmt.createWriterFor (new FileOutputStream (wav), 44100.0, 2, 24, {}, 0));
+                const int N = 44100 * 14; AudioBuffer<float> b (2, N);
+                for (int i = 0; i < N; ++i) { const float v = (float) (0.1 * std::sin (2.0 * MathConstants<double>::pi * 1000.0 * i / 44100.0) + 0.1 * std::sin (2.0 * MathConstants<double>::pi * 15000.0 * i / 44100.0)); b.setSample (0, i, v); b.setSample (1, i, v); }
+                w->writeFromAudioSampleBuffer (b, 0, N);
+            }
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+            String err; const bool ok = q.loadReference (wav, err);
+            for (int i = 0; i < 800 && ! q.refAnalysed.load(); ++i) pump (20);
+            q.setParam ("mon_ref", 1); pump (50);
+            AudioBuffer<float> b (2, 512); MidiBuffer midi; std::vector<float> y;
+            for (int k = 0; k < 300; ++k) { b.clear(); q.processBlock (b, midi); if (k > 100) for (int i = 0; i < 512; ++i) y.push_back (b.getSample (0, i)); }
+            auto tone = [&] (double f) { std::complex<double> X = 0; for (size_t i = 0; i < y.size(); ++i) X += (double) y[i] * std::polar (1.0, -2.0 * MathConstants<double>::pi * f * (double) i / fs); return mm::gainToDb (2.0 * std::abs (X) / (double) y.size() + 1e-30); };
+            std::printf ("  référence 44,1 kHz dans un projet 48 kHz : chargée %d, analysée %d, 1 kHz %.2f dB, 15 kHz %.2f dB (attendus -20.00 et -20.00)\n", (int) ok, (int) q.refAnalysed.load(), tone (1000.0), tone (15000.0));
+            MemoryBlock mb; q.getStateInformation (mb);
+            MasterMixProcessor q2; q2.prepareToPlay (fs, 512); q2.setStateInformation (mb.getData(), (int) mb.getSize());
+            for (int i = 0; i < 800 && ! q2.refAnalysed.load(); ++i) pump (20);
+            std::printf ("  référence après réouverture du projet : %s, analysée %d, écoute référence %d (attendu 0)\n", q2.referenceName().toRawUTF8(), (int) q2.refAnalysed.load(), (int) q2.pv ("mon_ref"));
+        }
+        // 6. analyse : bruit rose = spectre plat, à 48 et 96 kHz
+        for (double f2 : { 48000.0, 96000.0 })
+        {
+            MasterMixProcessor q; q.prepareToPlay (f2, 512); pump (100);
+            std::mt19937 rng (3); std::normal_distribution<double> nd (0.0, 1.0);
+            double st[2][7] {};
+            auto pink = [&] (int c) { const double w = nd (rng); double* b = st[c];
+                b[0] = 0.99886 * b[0] + w * 0.0555179; b[1] = 0.99332 * b[1] + w * 0.0750759; b[2] = 0.96900 * b[2] + w * 0.1538520; b[3] = 0.86650 * b[3] + w * 0.3104856;
+                b[4] = 0.55000 * b[4] + w * 0.5329522; b[5] = -0.7616 * b[5] - w * 0.0168980; const double o = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362; b[6] = w * 0.115926; return o * 0.03; };
+            q.startAnalysis (false);
+            AudioBuffer<float> b (2, 512); MidiBuffer midi;
+            for (int k = 0; k < (int) (40.0 * f2 / 512); ++k) { for (int i = 0; i < 512; ++i) { b.setSample (0, i, (float) pink (0)); b.setSample (1, i, (float) pink (1)); } q.processBlock (b, midi); if ((k & 63) == 0) pump (1); }
+            q.finishAnalysis(); waitAnalysis (q);
+            const auto& r = q.analyzer.report;
+            std::printf ("  bruit rose à %.0f kHz : pente %+.2f dB/oct, zones", f2 / 1000.0, r.slope);
+            for (int z = 0; z < mm::MixReport::kZones; ++z) std::printf (" %+.1f", r.zoneDev[(size_t) z]);
+            std::printf (", perte en mono %.1f dB, balance %+.1f dB\n", r.monoLossDb, r.balanceDb);
+        }
+        return 0;
+    }
 
     //------------------------------------------------------------------ 1. alignement : la latence annoncée doit égaler le retard réel, réglage par réglage
     {

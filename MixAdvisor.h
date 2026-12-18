@@ -39,6 +39,7 @@ namespace mm
         bool applied = false;
         int module = -1;                  // module à afficher après application
         int origin = 0;                   // 0 analyse, 1 comparaison à la référence, 2 album
+        bool manual = false;              // à valider à l'oreille : jamais appliquée par « Tout appliquer »
         // plan de volume : gain total entrée -> sortie du limiteur trouvé par simulation. Le gain du limiteur
         // est calculé au moment d'appliquer, d'après la sonie que la chaîne réglée à cet instant ajoute ou retire.
         double planGain = std::numeric_limits<double>::quiet_NaN();
@@ -49,6 +50,41 @@ namespace mm
 
     inline juce::String hz (double f) { return f >= 1000 ? juce::String (f / 1000.0, f >= 10000 ? 1 : 1) + " kHz" : juce::String ((int) std::round (f)) + " Hz"; }
     inline juce::String db1 (double d) { return (d >= 0.05 ? "+" : "") + juce::String (d, 1) + " dB"; }
+
+    //---------------------------------------------------------------- plan de volume
+    // Pas de cible de sonie fixée d'avance. On rejoue le limiteur sur le morceau entier (simulation par blocs
+    // de 2,5 ms) et on monte le gain tant que son travail reste inaudible :
+    //  - réduction moyenne pondérée par la sonie : 2,5 dB pour un mix à transitoires (le limiteur ne mord que
+    //    sur les attaques), 1,8 dB pour un mix dense (la réduction y est continue et s'entend comme un écrasement) ;
+    //  - sur les 1 % de passages les plus sollicités : 7 dB (transitoires) ou 5 dB (dense) ;
+    //  - une marge crête / sonie d'au moins 7 dB, en dessous de laquelle le master « fatigue ».
+    // L'écrêteur doux placé avant le limiteur prend en charge les toutes premières crêtes (1,5 dB / 0,8 dB).
+    // chain : gain bloc par bloc de la chaîne réglée (EQ, couleur, compresseurs). Sans lui, le plan porte sur le mix brut ;
+    // avec lui, « gain » est directement le gain du limiteur.
+    struct VolumePlan { bool ok = false, punchy = false; double gain = 0, lufs = -200, clipDb = 0.8, ceiling = -1.0; MixReport::Sim sim; };
+    inline int planStyle (const MixReport& r)
+    {
+        const double density = juce::jlimit (0.0, 1.0, (14.0 - r.plr) / 6.0 * 0.6 + (8.0 - r.transient) / 6.0 * 0.4);
+        return r.transient > 7.0 ? (int) lmix::punch : (density > 0.6 ? (int) lmix::modern : (int) lmix::loud);
+    }
+    inline VolumePlan planVolume (const MixReport& r, const std::vector<float>* chain = nullptr, const MixReport::LimModel* model = nullptr)
+    {
+        VolumePlan p;
+        p.punchy = r.transient > 7.0;
+        p.clipDb = p.punchy ? 1.5 : 0.8;
+        const auto lm = model != nullptr ? *model : MixReport::LimModel::forStyle (planStyle (r));
+        if (r.blkPk.size() <= 2000) return p;
+        const double budAvg = p.punchy ? 2.5 : 1.8, budP99 = p.punchy ? 7.0 : 5.0, minPlr = 7.0;
+        auto ok = [&] (double g) { const auto sm = r.simulate (g, p.ceiling, p.clipDb, &lm, chain); return sm.grAvg <= budAvg && sm.grP99 <= budP99 && p.ceiling - sm.lufs >= minPlr; };
+        double lo = -12.0, hi = 30.0;
+        if (! ok (lo)) hi = lo;
+        for (int it = 0; it < 24 && hi - lo > 0.05; ++it) { const double m = 0.5 * (lo + hi); (ok (m) ? lo : hi) = m; }
+        p.gain = lo;
+        p.sim = r.simulate (lo, p.ceiling, p.clipDb, &lm, chain);
+        p.lufs = p.sim.lufs;
+        p.ok = true;
+        return p;
+    }
 
     inline std::vector<Suggestion> adviseMix (const MixReport& r, float* targetOut = nullptr)
     {
@@ -74,6 +110,17 @@ namespace mm
             add (Suggestion::health, 1, juce::String::fromUTF8 ("Composante continue"),
                  juce::String::fromUTF8 ("Le mix a un décalage continu : il mange de la marge dans le limiteur. Le filtre DC du limiteur le retire."),
                  { Change::s ("lim", "dc", 1.0f) }, kModLimit);
+
+        if (r.seconds < 45.0)
+            add (Suggestion::health, 0, juce::String::fromUTF8 ("Analyse courte"),
+                 juce::String::fromUTF8 ("Je n'ai écouté que ") + juce::String ((int) std::round (r.seconds)) + juce::String::fromUTF8 (" s. Le volume final et la dynamique se jugent sur le passage le plus fort, l'équilibre sur tout le titre : relance l'analyse sur le morceau entier (ou au moins un couplet et un refrain) avant de valider."),
+                 {}, kModIn);
+        if (std::abs (r.balanceDb) > 1.0f && r.corr > 0.2f)
+            add (Suggestion::stereo, std::abs (r.balanceDb) > 2.0f ? 2 : 1, juce::String::fromUTF8 (r.balanceDb > 0 ? "Le mix penche à droite" : "Le mix penche à gauche"),
+                 juce::String::fromUTF8 ("Sur l'ensemble du titre, le canal ") + juce::String::fromUTF8 (r.balanceDb > 0 ? "droit" : "gauche") + juce::String::fromUTF8 (" est ") + juce::String (std::abs (r.balanceDb), 1)
+                 + juce::String::fromUTF8 (" dB plus fort que l'autre : le centre (voix, kick, basse) se décale. Je peux recentrer à la balance d'entrée, mais c'est à valider à l'oreille (un instrument placé d'un seul côté donne la même mesure) : ce point n'est pas inclus dans « Tout appliquer »."),
+                 { Change::m ("in_bal", (float) juce::jlimit (-30.0, 30.0, (r.balanceDb > 0 ? -1.0 : 1.0) * 100.0 * (1.0 - std::pow (10.0, -std::abs (r.balanceDb) / 20.0)))) }, kModIn),
+            out.back().manual = true;
 
         //---------------------------------------------------------------- infra-grave et grave
         const float sub = r.zoneDev[0], bass = r.zoneDev[1], lowMid = r.zoneDev[2], mid = r.zoneDev[3], pres = r.zoneDev[4], sibz = r.zoneDev[5], air = r.zoneDev[6];
@@ -173,9 +220,12 @@ namespace mm
 
         // résonances
         for (auto& res : r.resonances)
+        {
             add (Suggestion::tone, 0, juce::String::fromUTF8 ("Résonance à ") + hz (res.hz),
                  juce::String::fromUTF8 ("Pic étroit de ") + db1 (res.db) + juce::String::fromUTF8 (" au-dessus du spectre voisin. À vérifier à l'oreille (une note tenue peut créer un pic) : encoche fine."),
                  { Change::band (qmix::bell, res.hz, juce::jmax (-3.0f, -res.db * 0.4f), 5.0f) }, kModEq);
+            out.back().manual = true;
+        }
 
         //---------------------------------------------------------------- stéréo
         if (r.lowSideDb > -14.0f || r.lowCorr < 0.6f)
@@ -197,36 +247,14 @@ namespace mm
                  { Change::m ("st_width", 118.0f) }, kModStereo);
 
         //---------------------------------------------------------------- dynamique et plan de volume
-        const bool punchy = r.transient > 7.0;
         const double density = juce::jlimit (0.0, 1.0, (14.0 - r.plr) / 6.0 * 0.6 + (8.0 - r.transient) / 6.0 * 0.4);
-        const double ceiling = -1.0;
-        // Plan de volume : pas de cible de sonie fixée d'avance. On rejoue le limiteur sur le morceau entier
-        // (simulation par blocs de 2,5 ms) et on monte le gain tant que son travail reste inaudible :
-        //  - réduction moyenne pondérée par la sonie : 2,5 dB pour un mix à transitoires (le limiteur ne
-        //    mord que sur les attaques), 1,8 dB pour un mix dense (la réduction y est continue et s'entend
-        //    comme un écrasement) ;
-        //  - sur les 1 % de passages les plus sollicités : 7 dB (transitoires) ou 5 dB (dense) ;
-        //  - une marge crête / sonie d'au moins 7 dB, en dessous de laquelle le master « fatigue ».
-        // L'écrêteur doux placé avant le limiteur prend en charge les toutes premières crêtes (1,5 dB / 0,8 dB).
-        const double clipDb = punchy ? 1.5 : 0.8;
-        const double budAvg = punchy ? 2.5 : 1.8, budP99 = punchy ? 7.0 : 5.0, minPlr = 7.0;
-        double planG = std::numeric_limits<double>::quiet_NaN(), targetI = 0;
-        mm::MixReport::Sim plan;
-        if (r.blkPk.size() > 2000)
-        {
-            auto ok = [&] (double g) { const auto sm = r.simulate (g, ceiling, clipDb); return sm.grAvg <= budAvg && sm.grP99 <= budP99 && ceiling - sm.lufs >= minPlr; };
-            double lo = -12.0, hi = 30.0;
-            if (! ok (lo)) hi = lo;
-            for (int it = 0; it < 24 && hi - lo > 0.05; ++it) { const double m = 0.5 * (lo + hi); (ok (m) ? lo : hi) = m; }
-            planG = lo;
-            plan = r.simulate (planG, ceiling, clipDb);
-            targetI = plan.lufs;
-        }
-        else
-        {
-            // morceau trop court pour la simulation : marge crête / sonie déduite de la densité
-            targetI = ceiling - (9.5 - 2.0 * density);
-        }
+        const auto vp = planVolume (r);
+        const bool punchy = vp.punchy;
+        const double ceiling = vp.ceiling, clipDb = vp.clipDb;
+        const mm::MixReport::Sim plan = vp.sim;
+        // morceau trop court pour la simulation : marge crête / sonie déduite de la densité
+        const double planG = vp.ok ? vp.gain : std::numeric_limits<double>::quiet_NaN();
+        const double targetI = vp.ok ? vp.lufs : ceiling - (9.5 - 2.0 * density);
         if (targetOut != nullptr) *targetOut = (float) targetI;
         // compression lente (glue) selon l'écart de niveau du morceau
         float glue = 0;
@@ -253,7 +281,7 @@ namespace mm
                    Change::s ("multi", "b2_pr", -10.0f), Change::s ("multi", "b3_pr", -12.0f), Change::s ("multi", "b4_pr", -12.0f) }, kModMulti);
 
         {
-            const int style = punchy ? (int) lmix::punch : (density > 0.6 ? (int) lmix::modern : (int) lmix::loud);
+            const int style = planStyle (r);
             const float clip = (float) (clipDb > 1.0 ? 20.0 : 10.0);
             const double gainNow = std::isfinite (planG) ? planG : targetI - r.integrated;
             juce::String why = std::isfinite (planG)
@@ -266,7 +294,7 @@ namespace mm
                  juce::String::fromUTF8 ("Le mix est à ") + juce::String (r.integrated, 1) + juce::String::fromUTF8 (" LUFS avec ") + juce::String (r.plr, 1)
                  + juce::String::fromUTF8 (" dB de dynamique crête / sonie. ") + why
                  + juce::String::fromUTF8 (" Plafond -1 dBTP, style ") + juce::String (lmix::styleName (style))
-                 + juce::String::fromUTF8 (", écrêtage doux sur les premières crêtes. Le gain tient compte des corrections déjà appliquées."),
+                 + juce::String::fromUTF8 (", écrêtage doux sur les premières crêtes. Au moment d'appliquer, le plan est recalculé avec la chaîne réglée (EQ, couleur, compresseurs) : appliquez-le en dernier."),
                  { Change::m ("lim_on", 1.0f), Change::m ("lim_gain", (float) juce::jlimit (-12.0, 30.0, gainNow - inAdj)), Change::m ("lim_ceiling", (float) ceiling),
                    Change::m ("lim_tp", 1.0f), Change::m ("lim_style", (float) style), Change::s ("lim", "clip", clip),
                    Change::m ("lim_transient", punchy ? 30.0f : 10.0f), Change::s ("lim", "os", 3.0f) }, kModLimit);
@@ -279,9 +307,18 @@ namespace mm
                  juce::String::fromUTF8 ("Mix plutôt doux et rond : une console Vintage et le transformateur Iron ajoutent de la densité sans durcir le haut."),
                  { Change::m ("con_on", 1.0f), Change::m ("con_model", 3.0f), Change::m ("con_drive", 2.0f), Change::m ("xfmr_type", 2.0f), Change::m ("xfmr_drive", 30.0f) }, kModConsole);
         else if (r.slope > -3.5 || pres > 1.0f)
+        {
+            // le grave en retrait a déjà reçu le transformateur Iron, le bas médium en creux la console Vintage : la couleur ne les défait pas
+            const bool ironKept = bass < -3.0f, vintageKept = lowMid < -3.0f;
+            std::vector<Change> c { Change::m ("con_on", 1.0f), Change::m ("con_drive", 1.0f), Change::m ("con_mix", 60.0f), Change::m ("xfmr_drive", 15.0f) };
+            if (! vintageKept) c.push_back (Change::m ("con_model", 4.0f));
+            if (! ironKept) c.push_back (Change::m ("xfmr_type", 1.0f));
             add (Suggestion::colour, 0, "Couleur",
-                 juce::String::fromUTF8 ("Mix déjà clair : je garde une couleur propre (transformateur Nickel, console Crisp légère) pour ne pas ajouter de dureté."),
-                 { Change::m ("con_on", 1.0f), Change::m ("con_model", 4.0f), Change::m ("con_drive", 1.0f), Change::m ("con_mix", 60.0f), Change::m ("xfmr_type", 1.0f), Change::m ("xfmr_drive", 15.0f) }, kModConsole);
+                 juce::String::fromUTF8 ("Mix déjà clair : je garde une couleur propre (")
+                 + juce::String::fromUTF8 (ironKept ? "transformateur Iron peu poussé pour l'assise du grave" : "transformateur Nickel")
+                 + juce::String::fromUTF8 (vintageKept ? ", console Vintage légère" : ", console Crisp légère") + juce::String::fromUTF8 (") pour ne pas ajouter de dureté."),
+                 c, kModConsole);
+        }
         else
             add (Suggestion::colour, 0, "Couleur",
                  juce::String::fromUTF8 ("Équilibre sain : une touche de bande (30 ips, mélange 40 %) arrondit les crêtes et colle le haut du spectre."),
@@ -317,6 +354,15 @@ namespace mm
                  juce::String::fromUTF8 ("Le limiteur ne travaille que ") + juce::String (r.limGrAvg, 1) + juce::String::fromUTF8 (" dB et le PLR est de ") + juce::String (r.plr, 1)
                  + juce::String::fromUTF8 (" dB : on peut gagner 1.5 dB sans risque."),
                  { Change::m ("lim_gain", limGain + 1.5f) }, kModLimit);
+        if (targetLufs > -100.0f && r.integrated > targetLufs + 0.7 && r.limGrAvg <= 4.5f && r.plr >= 6.5)
+        {
+            const float down = (float) juce::jlimit (0.5, 4.0, r.integrated - targetLufs);
+            add (Suggestion::loudness, 1, juce::String::fromUTF8 ("Plus fort que le plan : ") + db1 (-down),
+                 juce::String::fromUTF8 ("Le master sort à ") + juce::String (r.integrated, 1) + juce::String::fromUTF8 (" LUFS alors que le plan de volume visait ") + juce::String (targetLufs, 1)
+                 + juce::String::fromUTF8 (" : la compression et la couleur ont ajouté de la densité après le calcul. Le limiteur travaille donc plus que prévu (")
+                 + juce::String (r.limGrAvg, 1) + juce::String::fromUTF8 (" dB). Je redescends son gain pour revenir au niveau où il reste inaudible."),
+                 { Change::m ("lim_gain", limGain - down) }, kModLimit);
+        }
         if (r.plr < 6.5)
             add (Suggestion::loudness, 2, juce::String::fromUTF8 ("Master trop écrasé"),
                  juce::String::fromUTF8 ("PLR de ") + juce::String (r.plr, 1) + juce::String::fromUTF8 (" dB : le master perd ses attaques et fatigue. Je redescends le gain du limiteur de 2 dB."),
@@ -368,6 +414,12 @@ namespace mm
                      juce::String::fromUTF8 ("Au-dessus de 10 kHz le master est ") + db1 (air) + juce::String::fromUTF8 (" sous sa tendance : la bande et le limiteur ont arrondi le haut. Un peu plus d'air."),
                      { Change::m ("tone_air", juce::jmin (4.0f, get ("tone_air") + juce::jmin (1.5f, -air * 0.3f))) }, kModEq);
         }
+        //---------------------------------------------------------------- écoute en mono (téléphones, enceintes connectées, clubs)
+        if (r.monoLossDb > 4.0f)
+            add (Suggestion::stereo, r.monoLossDb > 6.0f ? 2 : 1, juce::String::fromUTF8 ("Le master fond en mono"),
+                 juce::String::fromUTF8 ("Écouté en mono, le master perd ") + juce::String (r.monoLossDb, 1) + juce::String::fromUTF8 (" dB (un mix sain en perd 1 à 3) : des éléments larges ou hors phase disparaissent sur un téléphone ou une enceinte connectée. Je resserre l'image ; vérifie avec l'écoute Mono.")
+                 + (in != nullptr && in->valid && in->monoLossDb > 4.0f ? juce::String::fromUTF8 (" Le mix arrivait déjà ainsi : le vrai remède est au mixage (phase des pistes doublées, élargisseurs).") : juce::String()),
+                 { Change::m ("st_on", 1.0f), Change::m ("st_width", juce::jmax (60.0f, get ("st_width") - (r.monoLossDb > 6.0f ? 25.0f : 15.0f))) }, kModStereo);
         if (r.sibilance > 9.0f)
             add (Suggestion::tone, 1, juce::String::fromUTF8 ("Aigus durcis au limiteur"),
                  juce::String::fromUTF8 ("Les sibilances ressortent de ") + db1 (r.sibilance) + juce::String::fromUTF8 (" après traitement. Bande dynamique à 7 kHz."),
@@ -377,6 +429,26 @@ namespace mm
                  juce::String::fromUTF8 ("Sonie ") + juce::String (r.integrated, 1) + juce::String::fromUTF8 (" LUFS, PLR ") + juce::String (r.plr, 1)
                  + juce::String::fromUTF8 (" dB, true peak ") + db1 (r.tp) + juce::String::fromUTF8 (", limiteur à ") + juce::String (r.limGrAvg, 1)
                  + juce::String::fromUTF8 (" dB en moyenne : fort, propre et équilibré. Rien à corriger."), {}, kModLimit);
+        //---------------------------------------------------------------- ce que feront les plateformes (information, pas une cible)
+        {
+            // Normalisation de sonie à l'écoute : -14 LUFS chez Spotify, YouTube, Tidal et Amazon Music, -16 LUFS chez Apple Music
+            // (valeurs observées fin 2026 ; YouTube ne remonte jamais un titre plus faible).
+            const double d14 = -14.0 - r.integrated, d16 = -16.0 - r.integrated;
+            juce::String t = juce::String::fromUTF8 ("À ") + juce::String (r.integrated, 1) + juce::String::fromUTF8 (" LUFS, ");
+            if (d14 < -0.5)
+                t += juce::String::fromUTF8 ("Spotify, YouTube, Tidal et Amazon Music (-14 LUFS) baisseront ce master de ") + juce::String (-d14, 1)
+                   + juce::String::fromUTF8 (" dB, Apple Music (-16 LUFS) de ") + juce::String (-d16, 1)
+                   + juce::String::fromUTF8 (" dB. Chez elles, il ne sonnera donc pas plus fort qu'un master plus dynamique : seuls ses ") + juce::String (r.plr, 1)
+                   + juce::String::fromUTF8 (" dB de marge crête / sonie feront la différence. Sur CD, en téléchargement et en club, il garde son niveau.");
+            else if (d14 > 0.5)
+                t += juce::String::fromUTF8 ("ce master est sous le niveau de lecture des plateformes : Spotify et Tidal le remonteront (de ") + juce::String (std::min (d14, std::max (0.0, -1.0 - r.tp)), 1)
+                   + juce::String::fromUTF8 (" dB au plus, sans dépasser -1 dBTP), YouTube le laissera tel quel")
+                   + (d16 < -0.5 ? juce::String::fromUTF8 (", Apple Music (-16 LUFS) le baissera de ") + juce::String (-d16, 1) + " dB." : juce::String ("."));
+            else
+                t += juce::String::fromUTF8 ("ce master est au niveau de lecture de Spotify, YouTube, Tidal et Amazon Music (-14 LUFS) : il y sera joué tel quel ; Apple Music (-16 LUFS) le baissera de ")
+                   + juce::String (-d16, 1) + " dB.";
+            add (Suggestion::loudness, 0, juce::String::fromUTF8 ("Sur les plateformes"), t, {}, kModLimit);
+        }
         std::stable_sort (out.begin(), out.end(), [] (const Suggestion& a, const Suggestion& b) { return a.severity > b.severity; });
         return out;
     }

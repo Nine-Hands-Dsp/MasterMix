@@ -40,6 +40,8 @@ namespace mm
         std::array<float, kZones> zoneDev {}, zoneSpread {};
         std::array<float, kZones> zonePeakHz {};
         float lowCorr = 1, lowSideDb = -60, corr = 1, sideDb = -20, transient = 0, sibilance = 0, dc = 0;
+        float balanceDb = 0;                             // niveau du canal droit par rapport au gauche (dB) : > 0 = le mix penche à droite
+        float monoLossDb = 0;                            // niveau perdu quand on écoute en mono (dB) : 0 = identique, 3 = L et R sans rapport
         int clipped = 0;
         struct Res { float hz, db; };
         std::vector<Res> resonances;
@@ -54,23 +56,45 @@ namespace mm
         // et mesure la sonie intégrée obtenue (avec les portes de la BS.1770) et le travail du limiteur.
         static constexpr double kBlkSec = 0.0025;
         std::vector<float> blkPk, blkMs;
+        // niveau vu par les compresseurs, mêmes blocs : puissance L + R sans pondération (blkRaw) et après le filtre
+        // de sidechain (passe-haut 95 Hz, blkSc). Sert à prévoir le travail du Vari-Mu et du VCA (predictChainDb).
+        std::vector<float> blkRaw, blkSc;
         float tpOffset = 0;                              // écart true peak / crête échantillon du morceau
         struct Sim { double lufs = -200, grAvg = 0, grP99 = 0, grMax = 0; };
-        Sim simulate (double gainDb, double ceilingDb, double clipDb = 0.0, double releaseMs = 120.0) const
+        // Modèle du limiteur LMix : une enveloppe lente (nivellement) prend une part de la réduction, une enveloppe rapide
+        // le reste, chacune avec son retour (valeurs du style choisi, RELEASE à 100 ms). L'ancien modèle à un seul retour
+        // de 120 ms annonçait environ 1 dB de sonie en moins que le vrai limiteur.
+        struct LimModel
         {
+            double slowAmt = 0.6, slowAtkMs = 20.0, slowRelMs = 350.0, fastRelMs = 15.0;
+            static LimModel forStyle (int style, double releaseMs = 100.0)
+            {
+                const auto& st = lmix::styleSpec (style);
+                return { st.slowAmt, st.slowAtkMs, releaseMs * st.slowRelMul, std::max (1.0, releaseMs * st.fastRelMul) };
+            }
+        };
+        // chain : gain de la chaîne réglée, bloc par bloc (EQ, couleur, compresseurs), ajouté avant le limiteur
+        Sim simulate (double gainDb, double ceilingDb, double clipDb = 0.0, const LimModel* model = nullptr, const std::vector<float>* chain = nullptr) const
+        {
+            const LimModel lm = model != nullptr ? *model : LimModel();
             Sim out;
             const int N = (int) blkPk.size();
             if (N < 200 || (int) blkMs.size() != N) return out;
-            const double aRel = 1.0 - std::exp (-kBlkSec * 1000.0 / releaseMs), aAtk = 1.0 - std::exp (-kBlkSec * 1000.0 / 1.5);
+            if (chain != nullptr && (int) chain->size() != N) chain = nullptr;
+            auto cg = [chain] (int i) { return chain != nullptr ? (double) (*chain)[(size_t) i] : 0.0; };
+            auto co = [] (double ms) { return 1.0 - std::exp (-kBlkSec * 1000.0 / std::max (0.1, ms)); };
+            const double aSA = co (lm.slowAtkMs), aSR = co (lm.slowRelMs), aFR = co (lm.fastRelMs), aAtk = co (1.5);
             std::vector<float> env ((size_t) N);
-            double e = 0;
+            double e = 0, sl = 0, fa = 0;
             for (int i = 0; i < N; ++i)
             {
-                const double req = std::min (0.0, ceilingDb + clipDb - (blkPk[(size_t) i] + tpOffset + gainDb));
-                e = req < e ? req : e + (0.0 - e) * aRel;
-                env[(size_t) i] = (float) e;
+                const double req = std::min (0.0, ceilingDb + clipDb - (blkPk[(size_t) i] + tpOffset + gainDb + cg (i)));
+                const double st = lm.slowAmt * req;
+                sl += (st - sl) * (st < sl ? aSA : aSR);                 // nivellement lent
+                const double fr = std::min (0.0, req - sl);              // ce qui reste à l'enveloppe rapide
+                fa = fr < fa ? fr : fa + (0.0 - fa) * aFR;
+                env[(size_t) i] = (float) (sl + fa);
             }
-            e = 0;
             for (int i = N - 1; i >= 0; --i)        // anticipation : le gain descend juste avant la crête
             {
                 const double v = env[(size_t) i];
@@ -81,7 +105,7 @@ namespace mm
             double wsum = 0, grsum = 0;
             for (int i = 0; i < N; ++i)
             {
-                pw[(size_t) i] = blkMs[(size_t) i] * std::pow (10.0, (gainDb + env[(size_t) i]) / 10.0);
+                pw[(size_t) i] = blkMs[(size_t) i] * std::pow (10.0, (gainDb + cg (i) + env[(size_t) i]) / 10.0);
                 S[(size_t) i + 1] = S[(size_t) i] + pw[(size_t) i];
                 wsum += pw[(size_t) i]; grsum += pw[(size_t) i] * -env[(size_t) i];
                 out.grMax = std::max (out.grMax, (double) -env[(size_t) i]);
@@ -152,15 +176,21 @@ namespace mm
             grComp.store (std::max (grComp.load (std::memory_order_relaxed), compGr), std::memory_order_relaxed);
         }
 
-        // analyse hors temps réel (référence) : attend qu'il y ait de la place dans la file
-        void pushWaiting (const float* L, const float* R, int n, const std::function<bool()>& stop)
+        // analyse hors temps réel (référence, export du projet) : attend qu'il y ait de la place dans la file
+        // au lieu de perdre du son (un export va plus vite que l'analyse) ; maxWaitMs borne l'attente
+        void pushWaiting (const float* L, const float* R, int n, const std::function<bool()>& stop, float limGr = 0.0f, float compGr = 0.0f, int maxWaitMs = 4000)
         {
-            while (fifo.getFreeSpace() < n) { if (stop()) return; juce::Thread::sleep (2); }
-            push (L, R, n, 0.0f, 0.0f);
+            for (int w = 0; fifo.getFreeSpace() < n && state.load (std::memory_order_relaxed) == capturing; w += 2)
+            {
+                if (stop() || w >= maxWaitMs) return;
+                juce::Thread::sleep (2);
+            }
+            push (L, R, n, limGr, compGr);
         }
 
         MixReport report;                 // lu par le thread de messages quand state == done
-        MixReport inputReport;            // dernière analyse de l'entrée (sert au contrôle du master)
+        MixReport inputReport;            // dernière analyse de l'entrée (sert au contrôle du master) : écrite par le thread de
+                                          // messages seulement (pollAnalysis), jamais pendant que l'interface la lit
 
     private:
         juce::AbstractFifo fifo { kFifo };
@@ -168,11 +198,13 @@ namespace mm
         std::atomic<float> grLim { 0 }, grComp { 0 };
         double sr = 48000;
 
-        static constexpr int kOrder = 13, kN = 1 << kOrder, kHop = kN / 2;
-        juce::dsp::FFT fft { kOrder };
-        std::vector<float> frL = std::vector<float> ((size_t) kN), frR = std::vector<float> ((size_t) kN), win = std::vector<float> ((size_t) kN);
-        std::vector<float> fM = std::vector<float> ((size_t) kN * 2), fS = std::vector<float> ((size_t) kN * 2);
-        std::vector<double> accM = std::vector<double> ((size_t) kN / 2 + 1), accS = std::vector<double> ((size_t) kN / 2 + 1);
+        // Trames de ~170 ms quelle que soit la fréquence d'échantillonnage (8192 points à 44,1 / 48 kHz, 16384 à 88,2 / 96,
+        // 32768 à 176,4 / 192) : la résolution reste de ~6 Hz. Avec une taille fixe, le grave et l'infra-grave étaient
+        // jugés sur des raies de 12 ou 23 Hz dans les projets en haute résolution.
+        int kN = 8192, kHop = 4096;
+        std::unique_ptr<juce::dsp::FFT> fft;
+        std::vector<float> frL, frR, win, fM, fS;
+        std::vector<double> accM, accS;
         int frPos = 0, frames = 0;
         std::vector<std::array<float, MixReport::kZones>> zoneFrames;
         std::vector<float> sibFrames;
@@ -182,13 +214,33 @@ namespace mm
         double cLR = 0, cLL = 0, cRR = 0, lLR = 0, lLL = 0, lRR = 0;
         double envF = 0, envS = 0, trAcc = 0; int64_t trN = 0; double trWinMax = 0; int trWinCnt = 0;
         std::vector<float> limGrHist; double limGrSum = 0, compGrSum = 0; int grN = 0, grTick = 0;
-        Biquad kS[2], kH[2];                       // pondération K pour les blocs de la simulation
-        std::vector<float> blkPk, blkMs; double blkPkNow = 0, blkMsNow = 0; int blkCnt = 0, blkLen = 120;
+        Biquad kS[2], kH[2], scH[2];               // pondération K et filtre de sidechain pour les blocs de la simulation
+        std::vector<float> blkPk, blkMs, blkRaw, blkSc; double blkPkNow = 0, blkMsNow = 0, blkRawNow = 0, blkScNow = 0; int blkCnt = 0, blkLen = 120;
+
+        // puissance du spectre accumulé entre lo et hi (Hz) : chaque raie couvre [k - 1/2, k + 1/2] x binHz et compte au
+        // prorata de son recouvrement. Avant, une bande plus étroite qu'une raie (sous 50 Hz) recevait la raie entière :
+        // l'infra-grave était surestimé de 2 à 4 dB.
+        static double bandPower (const std::vector<double>& acc, double lo, double hi, double binHz, int nyq)
+        {
+            double p = 0;
+            const int k0 = std::max (1, (int) std::floor (lo / binHz + 0.5)), k1 = std::min (nyq, (int) std::floor (hi / binHz + 0.5));
+            for (int k = k0; k <= k1; ++k)
+            {
+                const double a = std::max (lo, (k - 0.5) * binHz), b = std::min (hi, (k + 0.5) * binHz);
+                if (b > a) p += acc[(size_t) k] * (b - a) / binHz;
+            }
+            return p;
+        }
 
         void resetAccumulators()
         {
+            const int order = sr > 100000.0 ? 15 : sr > 50000.0 ? 14 : 13;
+            if (fft == nullptr || fft->getSize() != (1 << order)) fft = std::make_unique<juce::dsp::FFT> (order);
+            kN = 1 << order; kHop = kN / 2;
+            frL.assign ((size_t) kN, 0.0f); frR.assign ((size_t) kN, 0.0f); win.assign ((size_t) kN, 0.0f);
+            fM.assign ((size_t) kN * 2, 0.0f); fS.assign ((size_t) kN * 2, 0.0f);
+            accM.assign ((size_t) kN / 2 + 1, 0.0); accS.assign ((size_t) kN / 2 + 1, 0.0);
             for (int i = 0; i < kN; ++i) win[(size_t) i] = (float) (0.5 - 0.5 * std::cos (2.0 * kPi * i / (kN - 1)));
-            std::fill (accM.begin(), accM.end(), 0.0); std::fill (accS.begin(), accS.end(), 0.0);
             frPos = 0; frames = 0; zoneFrames.clear(); sibFrames.clear();
             zoneFrames.reserve (20000); sibFrames.reserve (20000);
             loud.prepare (sr); peak = 0; dcSum[0] = dcSum[1] = 0; count = 0; clipRun = 0; clipEvents = 0;
@@ -196,9 +248,9 @@ namespace mm
             cLR = cLL = cRR = lLR = lLL = lRR = 0;
             envF = envS = trAcc = 0; trN = 0; trWinMax = 0; trWinCnt = 0;
             limGrSum = compGrSum = 0; grN = 0; grTick = 0; grLim = 0; grComp = 0;
-            for (int c = 0; c < 2; ++c) { kS[c].kShelf (sr); kH[c].kHighPass (sr); kS[c].reset(); kH[c].reset(); }
-            blkPk.clear(); blkMs.clear(); blkPk.reserve (200000); blkMs.reserve (200000);
-            blkPkNow = blkMsNow = 0; blkCnt = 0; blkLen = std::max (1, (int) std::lround (sr * MixReport::kBlkSec));
+            for (int c = 0; c < 2; ++c) { kS[c].kShelf (sr); kH[c].kHighPass (sr); scH[c].highPass (95.0, 0.7071, sr); kS[c].reset(); kH[c].reset(); scH[c].reset(); }
+            for (auto* v : { &blkPk, &blkMs, &blkRaw, &blkSc }) { v->clear(); v->reserve (200000); }
+            blkPkNow = blkMsNow = blkRawNow = blkScNow = 0; blkCnt = 0; blkLen = std::max (1, (int) std::lround (sr * MixReport::kBlkSec));
         }
 
         void run() override
@@ -234,11 +286,17 @@ namespace mm
                     if (++frPos == kN) { analyseFrame(); std::copy (frL.begin() + kHop, frL.end(), frL.begin()); std::copy (frR.begin() + kHop, frR.end(), frR.begin()); frPos = kN - kHop; }
                     {
                         const double kl = kH[0].tick (kS[0].tick (l)), kr = kH[1].tick (kS[1].tick (r));
+                        const double hl = scH[0].tick (l), hr = scH[1].tick (r);
                         blkMsNow += kl * kl + kr * kr; blkPkNow = std::max (blkPkNow, a);
+                        blkRawNow += l * l + r * r; blkScNow += hl * hl + hr * hr;
                         if (++blkCnt >= blkLen)
                         {
-                            if (blkPk.size() < 400000) { blkPk.push_back ((float) gainToDb (blkPkNow + 1e-9)); blkMs.push_back ((float) (blkMsNow / blkCnt)); }
-                            blkPkNow = blkMsNow = 0; blkCnt = 0;
+                            if (blkPk.size() < 400000)
+                            {
+                                blkPk.push_back ((float) gainToDb (blkPkNow + 1e-9)); blkMs.push_back ((float) (blkMsNow / blkCnt));
+                                blkRaw.push_back ((float) (blkRawNow / blkCnt)); blkSc.push_back ((float) (blkScNow / blkCnt));
+                            }
+                            blkPkNow = blkMsNow = blkRawNow = blkScNow = 0; blkCnt = 0;
                         }
                     }
                     if (++grTick >= grStep) { grTick = 0; limGrSum += grLim.exchange (0.0f); compGrSum += grComp.exchange (0.0f); ++grN; }
@@ -261,8 +319,8 @@ namespace mm
                 fS[(size_t) i] = 0.5f * (frL[(size_t) i] - frR[(size_t) i]) * w;
             }
             std::fill (fM.begin() + kN, fM.end(), 0.0f); std::fill (fS.begin() + kN, fS.end(), 0.0f);
-            fft.performFrequencyOnlyForwardTransform (fM.data());
-            fft.performFrequencyOnlyForwardTransform (fS.data());
+            fft->performFrequencyOnlyForwardTransform (fM.data());
+            fft->performFrequencyOnlyForwardTransform (fS.data());
             std::array<double, MixReport::kZones> ze {};
             static const double zl[MixReport::kZones + 1] = { 20, 45, 120, 500, 2000, 5000, 10000, 20000 };
             double sib = 0, ref = 0;
@@ -310,15 +368,15 @@ namespace mm
             r.clipped = clipEvents;
             r.dc = (float) (std::max (std::abs (dcSum[0]), std::abs (dcSum[1])) / std::max<int64_t> (1, count));
             r.corr = (float) (cLR / std::sqrt (cLL * cRR + 1e-30));
+            r.balanceDb = (float) (10.0 * std::log10 ((cRR + 1e-30) / (cLL + 1e-30)));
+            r.monoLossDb = (float) -(10.0 * std::log10 (std::max (1e-6, (cLL + cRR + 2.0 * cLR) / (2.0 * (cLL + cRR) + 1e-30))));
             r.lowCorr = (float) (lLR / std::sqrt (lLL * lRR + 1e-30));
             // spectre moyen en 1/6 d'octave (puissance par bande proportionnelle : un bruit rose est plat)
             const double binHz = sr / kN;
             for (int b = 0; b < MixReport::kBands; ++b)
             {
                 const double lo = 20.0 * std::pow (2.0, b / 6.0), hi = 20.0 * std::pow (2.0, (b + 1) / 6.0);
-                double pm = 0, ps = 0;
-                for (int k = std::max (1, (int) std::ceil (lo / binHz)); k <= kN / 2 && k * binHz < hi; ++k) { pm += accM[(size_t) k]; ps += accS[(size_t) k]; }
-                if (pm + ps <= 0) { const int k = std::clamp ((int) std::round (MixReport::bandHz (b) / binHz), 1, kN / 2); pm = accM[(size_t) k]; ps = accS[(size_t) k]; }
+                const double pm = bandPower (accM, lo, hi, binHz, kN / 2), ps = bandPower (accS, lo, hi, binHz, kN / 2);
                 r.ltas[(size_t) b] = (float) (10.0 * std::log10 ((pm + ps) / std::max (1, frames) + 1e-20));
                 r.sideLtas[(size_t) b] = (float) (10.0 * std::log10 (ps / std::max (1, frames) + 1e-20));
             }
@@ -361,16 +419,15 @@ namespace mm
             }
             // résonances : pics étroits (1/12 d'octave autour du pic) au-dessus du spectre lissé à 1/2 octave, 150 Hz - 6 kHz
             {
-                std::vector<double> fine (480, -200.0);   // 1/24 d'octave depuis 20 Hz
-                for (int b = 0; b < 480; ++b)
+                constexpr int kFine = 240;                // 1/24 d'octave de 20 Hz à 20 kHz
+                std::vector<double> fine ((size_t) kFine, -200.0);
+                for (int b = 0; b < kFine; ++b)
                 {
                     const double lo = 20.0 * std::pow (2.0, b / 24.0), hi = 20.0 * std::pow (2.0, (b + 1) / 24.0);
-                    double p = 0; int c = 0;
-                    for (int k = std::max (1, (int) std::ceil (lo / binHz)); k <= kN / 2 && k * binHz < hi; ++k) { p += accM[(size_t) k] + accS[(size_t) k]; ++c; }
-                    if (c == 0) { const int k = std::clamp ((int) std::round (std::sqrt (lo * hi) / binHz), 1, kN / 2); p = accM[(size_t) k] + accS[(size_t) k]; c = 1; }
-                    fine[(size_t) b] = 10.0 * std::log10 (p / c + 1e-30);    // densité moyenne par bin
+                    const double p = bandPower (accM, lo, hi, binHz, kN / 2) + bandPower (accS, lo, hi, binHz, kN / 2);
+                    fine[(size_t) b] = 10.0 * std::log10 (p * binHz / (hi - lo) + 1e-30);    // densité moyenne par raie
                 }
-                for (int b = 6; b < 474; ++b)
+                for (int b = 6; b < kFine - 6; ++b)
                 {
                     const double f = 20.0 * std::pow (2.0, (b + 0.5) / 24.0);
                     if (f < 150 || f > 6000) continue;
@@ -421,7 +478,7 @@ namespace mm
                 r.zoneDev[0] = fitDev (50.0, 250.0, 25.0, 45.0);
                 r.zoneDev[6] = fitDev (2500.0, 9000.0, 10000.0, 16000.0);
             }
-            r.blkPk = blkPk; r.blkMs = blkMs;
+            r.blkPk = blkPk; r.blkMs = blkMs; r.blkRaw = blkRaw; r.blkSc = blkSc;
             r.tpOffset = (float) std::max (0.0, r.tp - r.peakSample);
             r.transient = trN ? (float) (trAcc / trN) : 0.0f;
             r.sibilance = pct (sibFrames, 0.97) - pct (sibFrames, 0.50);
@@ -437,7 +494,6 @@ namespace mm
                 r.transientLoss = (float) (inputReport.transient - (trN ? trAcc / trN : 0.0));
             }
             report = r;
-            if (! r.isOutput && r.valid) inputReport = r;
         }
     };
 }

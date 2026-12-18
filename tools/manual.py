@@ -160,7 +160,7 @@ f.append(page(ANA, "L'assistant après une analyse : spectre moyen du mix (blanc
 f.append(P("Comment s'en servir", "h2"))
 f += bullets(["Cliquez sur la tuile <b>Assistant</b>, puis sur <b>Analyser le mix</b>, et lancez la lecture du morceau, idéalement en entier (au moins 10 secondes ; les passages les plus forts comptent le plus). Le mix est mesuré à l'<b>entrée</b> de MasterMix, avant tout traitement.",
               "Cliquez sur <b>Terminer l'écoute</b>. Les suggestions apparaissent, les plus importantes en premier (point rouge : important, orange : conseillé, bleu : à essayer).",
-              "<b>Appliquer</b> règle les modules concernés ; <b>Tout appliquer</b> applique tout, sauf les résonances étroites, à vérifier à l'oreille. Un clic sur une suggestion ouvre le module concerné pour l'ajuster.",
+              "<b>Appliquer</b> règle les modules concernés ; <b>Tout appliquer</b> applique tout, sauf ce qui se valide à l'oreille (résonances étroites, recentrage gauche / droite), et finit par le plan de volume. Un clic sur une suggestion ouvre le module concerné pour l'ajuster.",
               "Réécoutez, puis cliquez sur <b>Contrôler le master</b> et rejouez le morceau : cette seconde écoute porte sur la <b>sortie</b> et vérifie le travail du limiteur, la sonie obtenue, les crêtes true peak, le grave et les aigus. Appliquez ses corrections. Recommencez si besoin."])
 f.append(P("Ce que l'assistant écoute", "h2"))
 f.append(table([["Domaine", "Mesure", "Ce qu'il en tire"],
@@ -168,13 +168,15 @@ f.append(table([["Domaine", "Mesure", "Ce qu'il en tire"],
                 ["Résonances", "Pics étroits au-dessus du spectre voisin (1/24 d'octave contre 1/2 octave), 150 Hz à 6 kHz", "Encoche fine, à confirmer à l'oreille (une note tenue peut créer un pic)"],
                 ["Sibilances", "Énergie 5 - 9 kHz qui saute par moments par rapport à 1 - 4 kHz", "Bande dynamique de l'EQ qui ne descend que sur les pointes"],
                 ["Dynamique", "Sonie intégrée, PLR, LRA, indice de transitoires, écart de niveau par bande", "Compression lente (Vari-Mu), VCA pour canaliser les crêtes de batterie, multibande si le grave est irrégulier"],
-                ["Stéréo", "Corrélation et Side sous 120 Hz, corrélation globale", "Basses en mono (filtre elliptique), risque de phase, image à élargir"],
-                ["Santé", "Écrêtage déjà présent, marge true peak, composante continue", "Baisser l'entrée, filtre DC"],
+                ["Stéréo", "Corrélation et Side sous 120 Hz, corrélation globale, niveau comparé des canaux gauche et droit, niveau perdu à l'écoute en mono", "Basses en mono (filtre elliptique), risque de phase, image à élargir ou à resserrer, mix qui penche d'un côté, master qui « fond » en mono"],
+                ["Santé", "Écrêtage déjà présent, marge true peak, composante continue, durée écoutée", "Baisser l'entrée, filtre DC, analyse à refaire sur le titre entier si elle a duré moins de 45 s"],
                 ["Volume", "Enveloppe du morceau entier (crêtes et sonie pondérée K par blocs de 2,5 ms), densité, transitoires", "Limiteur rejoué sur tout le morceau : sonie finale atteignable sans écrasement audible, style de limiteur, écrêtage doux"],
                 ["Couleur", "Rondeur ou clarté du mix", "Console et transformateur adaptés, ou une touche de bande"]],
                [24 * mm, 66 * mm, W - 90 * mm]))
 f.append(P("Le volume final", "h2"))
 f.append(P("L'assistant ne vise pas une norme : il <b>rejoue le limiteur sur tout le morceau</b> écouté et cherche le gain le plus fort pour lequel son travail reste inaudible. Pour un mix aux attaques franches : 2,5 dB de réduction moyenne au plus, 7 dB sur les 1 % de passages les plus sollicités. Pour un mix dense, où la réduction est continue et s'entend comme un écrasement : 1,8 et 5 dB. Dans tous les cas, au moins 7 dB d'écart entre les crêtes et la sonie. Avec un plafond de −1 dBTP, le master sort aussi fort que le morceau le permet, fort comme les sorties actuelles, sans distorsion audible. Le gain du limiteur est calculé au moment d'appliquer, d'après ce que la chaîne réglée à cet instant (EQ, compression) ajoute ou retire ; avec <b>Tout appliquer</b>, il est posé en dernier. Le contrôle du master ajuste ensuite : il redonne de l'attaque si les transitoires se sont tassées, baisse le gain si le limiteur dépasse 4,5 dB de réduction moyenne ou si le PLR passe sous 6,5 dB, le monte s'il reste de la marge, et retouche l'équilibre tonal que le mono du grave, la saturation ou le limiteur ont déplacé."))
+f.append(P("<b>Le plan suit la chaîne.</b> Au moment d'appliquer le volume final, l'assistant rejoue le limiteur <b>derrière la chaîne telle qu'elle est réglée</b> : gain de l'EQ, de la tonalité, de l'imageur, couleur du transformateur et de la bande, travail du Vari-Mu et du VCA rejoué bloc par bloc sur le morceau, et un modèle du limiteur à deux enveloppes propre au style choisi. La sonie annoncée est celle que le master atteint (écart mesuré : 0 à 0,7 dB selon le mix). Appliquez donc le plan de volume en dernier ; <b>Tout appliquer</b> le fait de lui-même."))
+f.append(P("<b>Sur les plateformes.</b> Après « Contrôler le master », une ligne d'information dit de combien les services d'écoute baisseront ou remonteront le master (−14 LUFS pour Spotify, YouTube, Tidal et Amazon Music, −16 LUFS pour Apple Music, valeurs observées fin 2026). Ce n'est pas une cible : c'est ce qui arrivera au fichier, pour décider en connaissance de cause."))
 f.append(P("Les règles de l'assistant sont des repères d'écoute éprouvés, pas des mesures absolues : gardez toujours le dernier mot à l'oreille, en comparant avec <b>Gain match</b> et un morceau de <b>référence</b>.", "small"))
 
 f.append(P("Les outils de séance", "h2"))
@@ -256,7 +258,7 @@ f.append(table([["Écoute", "Rôle"],
                 ["Codec", "Simulation de l'encodage MP3 128 kb/s (coupure vers 16 kHz) ou AAC 256 kb/s (19,5 kHz) : on entend le haut du spectre tel qu'il sortira, et la ligne <b>TP APRÈS CODEC</b> remplace TRUE PEAK : la coupure raide fait remonter les crêtes, souvent de 0,5 à 1 dB au-dessus du plafond. Si elles dépassent 0 dBTP, baissez le plafond du limiteur. Ce n'est pas un encodeur : le bruit de quantification du codec n'est pas reproduit."]],
                [28 * mm, W - 28 * mm]))
 f.append(img(ecoutep, W))
-f.append(P("Gain match, Delta, Mono, Side, L, R, Référence, Solo et Codec ne servent qu'à l'écoute : coupez-les avant l'export. Les mesures portent sur la sortie, avant ces fonctions d'écoute.", "small"))
+f.append(P("Gain match, Delta, Mono, Side, L, R, Référence, Solo et Codec ne servent qu'à l'écoute. <b>Sécurité à l'export</b> : pendant un rendu hors temps réel du DAW (Render de REAPER en « Full-speed Offline »), MasterMix les ignore de lui-même, elles ne peuvent pas abîmer le fichier ; en rendu « Online » (temps réel), coupez-les. Seul Power (bypass général) reste pris en compte. Les mesures portent sur la sortie, avant ces fonctions d'écoute. La référence est enregistrée avec le projet et revient à sa réouverture ; à l'ouverture d'un projet, les écoutes repartent au neutre.", "small"))
 
 # ---------- 9. MIDI, fenêtre, presets ----------
 f.append(P("8. MIDI et automation", "h1"))
@@ -274,7 +276,8 @@ f += bullets(["Laissez de la marge dans le mix (crêtes vers −6 dBFS, pas de l
               "Démarrez par l'assistant, appliquez, puis affinez à l'oreille en <b>Gain match</b> et avec un morceau de <b>référence</b> du même style.",
               "Peu de traitement vaut mieux que beaucoup : des corrections d'EQ de 1 à 3 dB, 1 à 3 dB de compression lente, et un limiteur qui travaille moins de 4 dB en moyenne.",
               "Pour du metal en 7 ou 8 cordes : basses mono vers 120 - 150 Hz, multibande sur la bande grave si la corde grave fait varier le niveau, transformateur Steel pour l'assise, style de limiteur Punch ou Modern.",
-              "Pour l'export final : true peak, plafond −1 dBTP, dither selon le format du fichier ; coupez les fonctions d'écoute."])
+              "Pour l'export final : true peak, plafond −1 dBTP, dither selon le format du fichier. En rendu hors temps réel, les fonctions d'écoute restées allumées sont ignorées ; sans aucune écoute en service, la sortie du limiteur (plafond, dither) passe telle quelle, au bit près.",
+              "Un module coupé ne colore plus rien et ne consomme plus : il est remplacé par un retard exact de sa latence. La mise en route et la coupure d'un module se font en fondu, sans clic."])
 
 # ---------- 11. Caractéristiques ----------
 f.append(KeepTogether([P("11. Caractéristiques techniques", "h1"), table([

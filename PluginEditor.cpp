@@ -869,7 +869,7 @@ void MasterMixEditor::paint (Graphics& g)
     g.drawText ("SORTIE", Rectangle<float> (780 * s, 386 * s, 100 * s, 12 * s), Justification::centredLeft, false);
     g.setColour (col::label);
     g.setFont (font (0, 6.6f * s));
-    g.drawText (String::fromUTF8 ("Gain match, delta, mono et référence : écoute seulement, à couper avant l'export"),
+    g.drawText (String::fromUTF8 ("Écoutes (gain match, delta, mono, réf., solo, codec) : ignorées à l'export hors temps réel"),
                 Rectangle<float> (430 * s, 386 * s, 320 * s, 12 * s), Justification::centredRight, false);
     // écart à la cible de sonie (rappel)
     {
@@ -926,7 +926,7 @@ void MasterMixEditor::prevNextPreset (int dir)
     if (auto xml = parseXML (files[n]))
     {
         proc.pushHistory (String::fromUTF8 ("Avant chargement d'un preset"));
-        proc.loadFullTree (ValueTree::fromXml (*xml), false);
+        proc.loadFullTree (ValueTree::fromXml (*xml), true);
         proc.presetName = files[n].getFileNameWithoutExtension(); proc.presetDirty = false;
         repaint();
     }
@@ -959,7 +959,7 @@ void MasterMixEditor::loadPreset()
         if (auto xml = parseXML (f))
         {
             proc.pushHistory (String::fromUTF8 ("Avant chargement d'un preset"));
-        proc.loadFullTree (ValueTree::fromXml (*xml), false);
+        proc.loadFullTree (ValueTree::fromXml (*xml), true);
             proc.presetName = f.getFileNameWithoutExtension(); proc.presetDirty = false;
         }
         repaint();

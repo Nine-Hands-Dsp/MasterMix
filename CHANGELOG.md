@@ -1,5 +1,37 @@
 # MasterMix - historique des modifications
 
+## 1.5.0 (18 déc. 2026)
+- Demande : « Analyse ce VST3, corrige les bugs, les codes ne servant à rien, optimise et améliore le concept assistant ainsi que le DSP et moteur audio, trouve ce qui pourrait le rendre incontournable dans le mastering audio professionnel. »
+
+### Bugs corrigés
+- Analyse faussée dans le grave : une bande d'analyse plus étroite qu'une raie de la FFT (sous 50 Hz) recevait la raie entière, l'infra-grave était surestimé de 2 à 4 dB (« Infra-grave trop chargé » signalé à tort). Chaque raie compte maintenant au prorata de son recouvrement ; un bruit rose donne un spectre plat (zones à 0,0 dB, sub à -0,2 dB).
+- Analyse en 88,2 / 96 / 176,4 / 192 kHz : la FFT gardait 8192 points, donc des raies de 12 ou 23 Hz ; le grave n'était plus jugé correctement. Sa taille suit maintenant la fréquence d'échantillonnage (résolution d'environ 6 Hz partout).
+- Plan de volume : le master sortait jusqu'à 1,7 dB plus fort que la sonie annoncée. Le limiteur est maintenant rejoué derrière la chaîne réglée (EQ, tonalité, imageur, transformateur, bande, Vari-Mu et VCA rejoués bloc par bloc) avec un modèle à deux enveloppes du style de limiteur choisi. Écart mesuré : 0,0 dB (mix percussif, 48 et 96 kHz), -0,4 et -0,7 dB (mix denses).
+- Clic à la coupure du module COMP (transformateur, VCA, Vari-Mu) et de la bande : le traitement s'arrêtait d'un coup. Fondu de 5 ms à la coupure et à la mise en route, y compris pour l'imageur et la tonalité.
+- Modules coupés pas tout à fait neutres : le son traversait quand même deux suréchantillonnages 4x (0,4 échantillon d'écart à 10 kHz avec le chemin direct, visible au delta). Un étage coupé est remplacé par un retard exact : tous modules coupés, la sortie est l'entrée au bit près.
+- Annuler, A / B, preset ou PDF rechargé remettaient aussi Power et les écoutes (gain match, delta, mono, référence) dans leur ancien état. Ils restent maintenant comme ils sont. À l'ouverture d'un projet, Power revient comme enregistré et les écoutes repartent au neutre.
+- Référence : jouée à la mauvaise vitesse après un changement de fréquence d'échantillonnage du projet (elle est relue) ; perdue à la réouverture du projet (son chemin est enregistré, elle est relue en arrière-plan) ; conversion par interpolation de Lagrange qui retirait de l'aigu et repliait le haut du spectre en descendant de fréquence (sinus cardinal fenêtré + passe-bas : 1 kHz et 15 kHz au même niveau). Lecture, conversion et analyse en arrière-plan : l'interface ne se fige plus.
+- Accès concurrent : l'analyse du mix était recopiée par le thread d'analyse pendant que l'interface et le rapport pouvaient la lire (risque de plantage). Elle est maintenant publiée par le thread de messages.
+- « Tout appliquer » : la couleur pouvait défaire le transformateur Iron ou la console Vintage choisis juste avant pour un grave ou un bas médium en retrait.
+- Mode album : médiane fausse avec un nombre pair de titres.
+- Sortie : sans aucune écoute en service, la sortie du limiteur (plafond, dither) passe telle quelle, sans repasser par les fondus de l'écoute.
+
+### Code retiré
+- Machinerie de presets d'usine (valeurs, bandes, mode d'EQ, multibande) qui ne servait qu'au seul « Neutre » ; variables jamais lues (Transformer::drv, VcaComp::hpOn, ToneStage::count, tampon work, paramètre inutilisé de loadFullTree, lecture de uiSize aussitôt écrasée) ; calcul des résonances jusqu'à 20 MHz (480 bandes au lieu de 240) ; filtre de Butterworth écrit deux fois ; heuristique « 25 % du gain du Vari-Mu ».
+- Dépôt : notice PDF et notice.yml retirés de GitHub (la notice reste en local), JUCE pris en zip ou en dossier local (plus de git), scripts build_windows.bat et build_macos.sh.
+
+### Optimisation
+- Un module coupé n'est plus calculé (console, opto, multibande, étages analogiques 4x, bande) : réglages d'usine 32,5 % -> 17,4 % d'un coeur (machine de test, 48 kHz), tous modules coupés 35,9 % -> 9,0 %. La multibande coupée coûtait à elle seule 11,5 %. Un moteur reste calculé 2 s après sa coupure : les bascules rapides restent instantanées.
+
+### Assistant
+- Nouveaux contrôles : mix qui penche à gauche ou à droite (à valider à l'oreille, hors « Tout appliquer »), master qui fond en mono (niveau perdu en mono), analyse trop courte (moins de 45 s), master plus fort que le plan.
+- « Sur les plateformes » : après le contrôle du master, de combien Spotify, YouTube, Tidal, Amazon Music (-14 LUFS) et Apple Music (-16 LUFS) baisseront ou remonteront le master. Information, pas une cible.
+- Perte en mono et balance ajoutées aux mesures de la fiche PDF.
+
+### Moteur audio
+- Sécurité à l'export : pendant un rendu hors temps réel, gain match, delta, mono / side, référence, solo et codec sont ignorés ; un export ne peut plus être abîmé par une écoute restée allumée. L'analyse faite pendant un export ne perd plus de son.
+- Vérifications ajoutées à tools/render : arguments safe (sûreté du moteur), plan (précision du plan de volume), bench (charge processeur).
+
 ## 1.4.4 (18 déc. 2026)
 - Demande : « applique toutes tes recommandations » (comparatif GitHub / NAS du 18 déc.) : fusion de la version GitHub et de la version du NAS.
 - Repris de GitHub : menu Plugin size > Default size (taille des nouvelles fenêtres), ligne d'état sans scintillement.

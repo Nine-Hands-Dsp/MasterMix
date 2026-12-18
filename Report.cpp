@@ -265,7 +265,9 @@ MemoryBlock MasterMixProcessor::buildReportPdf (const String& title)
                           { "Transitoires", [] (const mm::MixReport& r) { return String (r.transient, 1) + " dB"; } },
                           { "Corrélation globale", [] (const mm::MixReport& r) { return String (r.corr, 2); } },
                           { "Corrélation du grave", [] (const mm::MixReport& r) { return String (r.lowCorr, 2); } },
-                          { "Side / total", [] (const mm::MixReport& r) { return String (r.sideDb, 1) + " dB"; } } };
+                          { "Side / total", [] (const mm::MixReport& r) { return String (r.sideDb, 1) + " dB"; } },
+                          { "Perte à l'écoute en mono", [] (const mm::MixReport& r) { return String (r.monoLossDb, 1) + " dB"; } },
+                          { "Balance (droite / gauche)", [] (const mm::MixReport& r) { return sg (r.balanceDb) + " dB"; } } };
         for (auto& m : ms)
         {
             w.fillColour (INK); w.text (M, y, String::fromUTF8 (m.n), 8.8f, Writer::regular);
@@ -500,7 +502,7 @@ void MasterMixProcessor::applySave (const ValueTree& save, int mask, const Strin
     pushHistory (String::fromUTF8 ("Avant chargement de « ") + fileName + String::fromUTF8 (" »"));
     const auto st = save.getChildWithName ("CURRENT").getChildWithName ("MASTERMIXSTATE");
     const bool all = (mask & ((1 << 9) - 1)) == ((1 << 9) - 1);
-    if (all) loadFullTree (st, false);
+    if (all) loadFullTree (st, true);
     else
     {
         // modules choisis : paramètres de MasterMix (par préfixe) et état du moteur correspondant
