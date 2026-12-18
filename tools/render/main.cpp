@@ -275,6 +275,87 @@ int main (int argc, char** argv)
         return 0;
     }
 
+    //------------------------------------------------------------------ 0 ter. outils de livraison (argument « pro »)
+    if (argc > 2 && String (argv[2]) == "pro")
+    {
+        std::printf ("OUTILS DE LIVRAISON\n");
+        auto pump = [] (int ms) { MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+        // matière : le mix de test, et une « référence » = le même mix avec une autre couleur (grave +4 dB, 3 kHz +3 dB, air -3 dB)
+        auto feed = [&] (MasterMixProcessor& q, TestMix& tm, double seconds)
+        {
+            AudioBuffer<float> buf (2, 512); MidiBuffer midi;
+            for (int k = 0; k < (int) (seconds * fs / 512); ++k)
+            {
+                for (int i = 0; i < 512; ++i) { float l, r; tm.next (l, r); buf.setSample (0, i, l * 0.5f); buf.setSample (1, i, r * 0.5f); }
+                q.processBlock (buf, midi);
+                if ((k & 63) == 0) pump (1);
+            }
+        };
+        File wav ("/tmp/mm_ref_match.wav"); wav.deleteFile();
+        {
+            WavAudioFormat fmt;
+            std::unique_ptr<AudioFormatWriter> w (fmt.createWriterFor (new FileOutputStream (wav), fs, 2, 24, {}, 0));
+            const int N = (int) fs * 40; AudioBuffer<float> b (2, N); TestMix tm (fs);
+            mm::Biquad f1[2], f2[2], f3[2];
+            for (int c = 0; c < 2; ++c) { f1[c].lowShelf (120.0, 0.7, 4.0, fs); f2[c].peak (3000.0, 1.0, 3.0, fs); f3[c].highShelf (9000.0, 0.7, -3.0, fs); }
+            for (int i = 0; i < N; ++i) { float l, r; tm.next (l, r); b.setSample (0, i, (float) f3[0].tick (f2[0].tick (f1[0].tick (l * 0.4)))); b.setSample (1, i, (float) f3[1].tick (f2[1].tick (f1[1].tick (r * 0.4)))); }
+            w->writeFromAudioSampleBuffer (b, 0, N);
+        }
+        MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+        for (auto* id : { "con_on", "comp_on", "st_on" }) q.setParam (id, 0);
+        q.setParam ("lim_gain", 4.0f);
+        String err; q.loadReference (wav, err);
+        for (int i = 0; i < 800 && ! q.refAnalysed.load(); ++i) pump (20);
+        auto check = [&] { TestMix tm (fs); feed (q, tm, 3.0); q.resetMeters = true; q.startAnalysis (true); feed (q, tm, 30.0); q.finishAnalysis(); waitAnalysis (q); };
+        // 1. courbe de correspondance : l'écart au spectre de la référence doit diminuer à chaque passe
+        check();
+        std::printf ("  match EQ : écart à la référence %.2f dB", q.referenceDistance());
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            auto adv = q.referenceAdvice();
+            int k = -1; for (int i = 0; i < (int) adv.size(); ++i) if (adv[(size_t) i].title.contains ("correspondance")) k = i;
+            if (k < 0) { std::printf (" (plus rien à rapprocher)"); break; }
+            if (pass == 0) std::printf ("\n     %s\n     %s\n  ", adv[(size_t) k].title.toRawUTF8(), adv[(size_t) k].detail.toRawUTF8());
+            q.suggestions = adv; q.applySuggestion (k); pump (300);
+            check();
+            std::printf (" -> %.2f dB", q.referenceDistance());
+        }
+        std::printf ("\n");
+        // 2. avant / après : bascule entre les réglages d'avant la dernière action et les réglages actuels, sans rien perdre
+        {
+            const float t0 = q.pv ("tone_tilt"); int b0 = 0; for (int b = 0; b < qmix::kNumBands; ++b) b0 += q.eq.bandValues (b).used ? 1 : 0;
+            const bool ok1 = q.toggleCompare(); pump (100);
+            int b1 = 0; for (int b = 0; b < qmix::kNumBands; ++b) b1 += q.eq.bandValues (b).used ? 1 : 0;
+            MemoryBlock mb; q.getStateInformation (mb);                       // enregistré pendant l'écoute « avant » : les réglages actuels
+            q.toggleCompare(); pump (100);
+            int b2 = 0; for (int b = 0; b < qmix::kNumBands; ++b) b2 += q.eq.bandValues (b).used ? 1 : 0;
+            MasterMixProcessor q2; q2.prepareToPlay (fs, 512); q2.setStateInformation (mb.getData(), (int) mb.getSize()); pump (100);
+            int b3 = 0; for (int b = 0; b < qmix::kNumBands; ++b) b3 += q2.eq.bandValues (b).used ? 1 : 0;
+            std::printf ("  avant / après : %d, bandes d'EQ actuelles %d, à l'écoute d'avant %d, au retour %d (inclinaison %.2f -> %.2f), projet enregistré pendant l'écoute d'avant : %d bandes (attendu %d)\n",
+                         (int) ok1, b0, b1, b2, t0, q.pv ("tone_tilt"), b3, b0);
+        }
+        // 3. livraison et contrôle qualité
+        for (int d = 0; d < mm::Delivery::kCount; ++d)
+        {
+            q.applyDestination (d); pump (200); check();
+            const auto qc = q.qualityCheck(); int bad = 0; String names;
+            for (auto& it : qc) if (it.state > 0) { ++bad; names << " [" << it.name << " : " << it.value << "]"; }
+            std::printf ("  livraison %-9s : plafond %.1f dBTP, dither %d, grave mono %.0f Hz ; master %.1f LUFS, TP %.2f dBTP, PLR %.1f ; qualité %d / %d%s\n", mm::Delivery::name (d),
+                         q.pv ("lim_ceiling"), (int) q.pv ("lim_dither"), q.pv ("st_mono"), q.outputReport.integrated, q.outputReport.tp, q.outputReport.plr, (int) qc.size() - bad, (int) qc.size(), names.toRawUTF8());
+        }
+        { const auto pdf = q.buildReportPdf ("Titre test"); File f (outDir + "/rapport_pro.pdf"); f.replaceWithData (pdf.getData(), pdf.getSize()); std::printf ("  fiche PDF avec contrôle qualité : %d octets\n", (int) pdf.getSize()); }
+        // 4. gain match par module : couper un module qui change le volume ne change plus la sonie
+        {
+            MasterMixProcessor m; m.prepareToPlay (fs, 512); pump (100);
+            m.setParam ("lim_on", 0); m.setParam ("comp_on", 0); m.setParam ("con_drive", 0.0f); m.setParam ("con_out", 5.0f); pump (200);
+            auto lufs = [&] { TestMix tm (fs); feed (m, tm, 4.0); m.resetMeters = true; feed (m, tm, 12.0); uint32_t h[lmix::Loudness::kBins]; lmix::Loudness::snapshot (m.loudOut.hist, h); return lmix::Loudness::integrated (h); };
+            const double on0 = lufs(); m.setParam ("con_on", 0); pump (100); const double off0 = lufs(); m.setParam ("con_on", 1); pump (100);
+            m.setParam ("mon_match", 1); pump (100); const double on1 = lufs(); m.setParam ("con_on", 0); pump (100); const double off1 = lufs();
+            std::printf ("  console à +5 dB coupée : sonie %+.2f dB sans Gain match, %+.2f dB avec (gain retenu pour le module %+.2f dB)\n", off0 - on0, off1 - on1, m.moduleGainDb[MasterMixProcessor::mConsole].load());
+        }
+        return 0;
+    }
+
     //------------------------------------------------------------------ 1. alignement : la latence annoncée doit égaler le retard réel, réglage par réglage
     {
         auto impulseDelay = [&] (const char* what)

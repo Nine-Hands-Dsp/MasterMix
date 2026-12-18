@@ -121,6 +121,25 @@ public:
     void restoreHistory (int index);                         // revient à un état de l'historique
     juce::String undoLabel() const { return history.empty() ? juce::String() : history.back().label; }
 
+    //------------------------------------------------------------------ avant / après : compare les réglages actuels à ceux d'avant la dernière action
+    bool toggleCompare();                                    // false : rien à comparer (historique vide)
+    void endCompare();                                       // revient aux réglages actuels (fait avant toute modification mémorisée)
+    std::atomic<bool> comparing { false };
+
+    //------------------------------------------------------------------ livraison (Streaming, CD, Vinyle) et contrôle qualité
+    std::atomic<int> destination { 0 };
+    mm::Delivery delivery() const { return mm::Delivery::get (destination.load()); }
+    void applyDestination (int d);                           // plafond, true peak, dither, grave mono (vinyle)
+    struct QcItem { juce::String name, value, advice; int state = 0; };   // 0 conforme, 1 à vérifier, 2 à corriger
+    std::vector<QcItem> qualityCheck() const;                // d'après le dernier contrôle du master
+    std::vector<mm::Suggestion> qualityAdvice() const;       // les points à revoir, en suggestions
+
+    //------------------------------------------------------------------ référence : courbe de correspondance
+    double referenceDistance() const;                        // écart moyen des spectres (dB), -1 si pas de comparaison possible
+
+    //------------------------------------------------------------------ gain match par module : un module coupé garde le niveau qu'il donnait
+    std::array<std::atomic<float>, numModules> moduleGainDb;
+
     //------------------------------------------------------------------ écoute : module seul, bande d'EQ seule, codec
     std::atomic<int> soloModule { -1 };                      // module écouté seul (les autres en bypass, latence conservée)
     std::atomic<int> soloBand { -1 };                        // bande d'EQ écoutée seule (filtre passe-bande à sa place M / S / L / R)
@@ -263,8 +282,24 @@ private:
     int refPos = 0;
     double refSm = 0.0;
 
-    // A / B
-    juce::ValueTree abState[2];
+    // A / B, avant / après
+    juce::ValueTree abState[2], compareState;
+
+    // gain match par module : sonie (pondération K) avant et après chaque module, moyennée sur quelques secondes
+    struct KPoint
+    {
+        mm::Biquad s[2], h[2];
+        void prepare (double fs) { for (int c = 0; c < 2; ++c) { s[c].kShelf (fs); h[c].kHighPass (fs); s[c].reset(); h[c].reset(); } }
+        double measure (const float* L, const float* R, int n)
+        {
+            double e = 0;
+            for (int i = 0; i < n; ++i) { const double l = h[0].tick (s[0].tick (L[i])), r = h[1].tick (s[1].tick (R[i])); e += l * l + r * r; }
+            return e / juce::jmax (1, n);
+        }
+    };
+    KPoint modK[kMovable + 1];
+    double modIn[numModules] {}, modOut[numModules] {}, modComp[numModules] {};
+    bool modMatchWas = false;
 
     // écoute codec (simulation de la bande passante de l'encodeur) et bande d'EQ seule
     mm::CodecSim codecSim;

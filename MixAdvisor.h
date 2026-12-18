@@ -38,7 +38,7 @@ namespace mm
         std::vector<Change> changes;
         bool applied = false;
         int module = -1;                  // module à afficher après application
-        int origin = 0;                   // 0 analyse, 1 comparaison à la référence, 2 album
+        int origin = 0;                   // 0 analyse, 1 comparaison à la référence, 2 album, 3 contrôle qualité
         bool manual = false;              // à valider à l'oreille : jamais appliquée par « Tout appliquer »
         // plan de volume : gain total entrée -> sortie du limiteur trouvé par simulation. Le gain du limiteur
         // est calculé au moment d'appliquer, d'après la sonie que la chaîne réglée à cet instant ajoute ou retire.
@@ -61,20 +61,38 @@ namespace mm
     // L'écrêteur doux placé avant le limiteur prend en charge les toutes premières crêtes (1,5 dB / 0,8 dB).
     // chain : gain bloc par bloc de la chaîne réglée (EQ, couleur, compresseurs). Sans lui, le plan porte sur le mix brut ;
     // avec lui, « gain » est directement le gain du limiteur.
+    // Destination de livraison : ce que le support impose (plafond, résolution, marge), pas une cible de sonie.
+    struct Delivery
+    {
+        int id = 0; double ceiling = -1.0, minPlr = 7.0; int ditherBits = 24; bool vinyl = false;
+        static Delivery get (int d)
+        {
+            switch (d)
+            {
+                case 1:  return { 1, -0.3, 7.0, 16, false };     // CD : 16 bits, plafond -0,3 dBTP
+                case 2:  return { 2, -1.0, 9.0, 24, true };      // pré-master vinyle : dynamique, grave mono, aigus tenus
+                default: return { 0, -1.0, 7.0, 24, false };     // streaming et fichiers : -1 dBTP (marge pour l'encodage)
+            }
+        }
+        static const char* name (int d) { return d == 1 ? "CD" : d == 2 ? "Vinyle" : "Streaming"; }
+        static constexpr int kCount = 3;
+    };
+
     struct VolumePlan { bool ok = false, punchy = false; double gain = 0, lufs = -200, clipDb = 0.8, ceiling = -1.0; MixReport::Sim sim; };
     inline int planStyle (const MixReport& r)
     {
         const double density = juce::jlimit (0.0, 1.0, (14.0 - r.plr) / 6.0 * 0.6 + (8.0 - r.transient) / 6.0 * 0.4);
         return r.transient > 7.0 ? (int) lmix::punch : (density > 0.6 ? (int) lmix::modern : (int) lmix::loud);
     }
-    inline VolumePlan planVolume (const MixReport& r, const std::vector<float>* chain = nullptr, const MixReport::LimModel* model = nullptr)
+    inline VolumePlan planVolume (const MixReport& r, const std::vector<float>* chain = nullptr, const MixReport::LimModel* model = nullptr, const Delivery& dv = {})
     {
         VolumePlan p;
+        p.ceiling = dv.ceiling;
         p.punchy = r.transient > 7.0;
         p.clipDb = p.punchy ? 1.5 : 0.8;
         const auto lm = model != nullptr ? *model : MixReport::LimModel::forStyle (planStyle (r));
         if (r.blkPk.size() <= 2000) return p;
-        const double budAvg = p.punchy ? 2.5 : 1.8, budP99 = p.punchy ? 7.0 : 5.0, minPlr = 7.0;
+        const double budAvg = p.punchy ? 2.5 : 1.8, budP99 = p.punchy ? 7.0 : 5.0, minPlr = dv.minPlr;
         auto ok = [&] (double g) { const auto sm = r.simulate (g, p.ceiling, p.clipDb, &lm, chain); return sm.grAvg <= budAvg && sm.grP99 <= budP99 && p.ceiling - sm.lufs >= minPlr; };
         double lo = -12.0, hi = 30.0;
         if (! ok (lo)) hi = lo;
@@ -86,7 +104,7 @@ namespace mm
         return p;
     }
 
-    inline std::vector<Suggestion> adviseMix (const MixReport& r, float* targetOut = nullptr)
+    inline std::vector<Suggestion> adviseMix (const MixReport& r, float* targetOut = nullptr, const Delivery& dv = {})
     {
         std::vector<Suggestion> out;
         if (! r.valid) return out;
@@ -248,7 +266,7 @@ namespace mm
 
         //---------------------------------------------------------------- dynamique et plan de volume
         const double density = juce::jlimit (0.0, 1.0, (14.0 - r.plr) / 6.0 * 0.6 + (8.0 - r.transient) / 6.0 * 0.4);
-        const auto vp = planVolume (r);
+        const auto vp = planVolume (r, nullptr, nullptr, dv);
         const bool punchy = vp.punchy;
         const double ceiling = vp.ceiling, clipDb = vp.clipDb;
         const mm::MixReport::Sim plan = vp.sim;
@@ -293,7 +311,7 @@ namespace mm
             add (Suggestion::loudness, 2, juce::String::fromUTF8 ("Volume final : ") + juce::String (targetI, 1) + " LUFS",
                  juce::String::fromUTF8 ("Le mix est à ") + juce::String (r.integrated, 1) + juce::String::fromUTF8 (" LUFS avec ") + juce::String (r.plr, 1)
                  + juce::String::fromUTF8 (" dB de dynamique crête / sonie. ") + why
-                 + juce::String::fromUTF8 (" Plafond -1 dBTP, style ") + juce::String (lmix::styleName (style))
+                 + juce::String::fromUTF8 (" Livraison ") + Delivery::name (dv.id) + juce::String::fromUTF8 (" : plafond ") + juce::String (ceiling, 1) + juce::String::fromUTF8 (" dBTP, au moins ") + juce::String (dv.minPlr, 0) + juce::String::fromUTF8 (" dB de marge crête / sonie. Style ") + juce::String (lmix::styleName (style))
                  + juce::String::fromUTF8 (", écrêtage doux sur les premières crêtes. Au moment d'appliquer, le plan est recalculé avec la chaîne réglée (EQ, couleur, compresseurs) : appliquez-le en dernier."),
                  { Change::m ("lim_on", 1.0f), Change::m ("lim_gain", (float) juce::jlimit (-12.0, 30.0, gainNow - inAdj)), Change::m ("lim_ceiling", (float) ceiling),
                    Change::m ("lim_tp", 1.0f), Change::m ("lim_style", (float) style), Change::s ("lim", "clip", clip),
@@ -329,7 +347,7 @@ namespace mm
     }
 
     // contrôle du master : r = analyse de la sortie, get = valeur actuelle d'un paramètre de MasterMix
-    inline std::vector<Suggestion> adviseMaster (const MixReport& r, std::function<float (const char*)> get, float targetLufs = -200.0f, const MixReport* in = nullptr)
+    inline std::vector<Suggestion> adviseMaster (const MixReport& r, std::function<float (const char*)> get, float targetLufs = -200.0f, const MixReport* in = nullptr, const Delivery& dv = {})
     {
         std::vector<Suggestion> out;
         if (! r.valid) return out;
@@ -354,7 +372,7 @@ namespace mm
                  juce::String::fromUTF8 ("Le limiteur ne travaille que ") + juce::String (r.limGrAvg, 1) + juce::String::fromUTF8 (" dB et le PLR est de ") + juce::String (r.plr, 1)
                  + juce::String::fromUTF8 (" dB : on peut gagner 1.5 dB sans risque."),
                  { Change::m ("lim_gain", limGain + 1.5f) }, kModLimit);
-        if (targetLufs > -100.0f && r.integrated > targetLufs + 0.7 && r.limGrAvg <= 4.5f && r.plr >= 6.5)
+        if (targetLufs > -100.0f && r.integrated > targetLufs + 0.7 && r.limGrAvg <= 4.5f && r.plr >= dv.minPlr - 0.5)
         {
             const float down = (float) juce::jlimit (0.5, 4.0, r.integrated - targetLufs);
             add (Suggestion::loudness, 1, juce::String::fromUTF8 ("Plus fort que le plan : ") + db1 (-down),
@@ -363,14 +381,16 @@ namespace mm
                  + juce::String (r.limGrAvg, 1) + juce::String::fromUTF8 (" dB). Je redescends son gain pour revenir au niveau où il reste inaudible."),
                  { Change::m ("lim_gain", limGain - down) }, kModLimit);
         }
-        if (r.plr < 6.5)
+        if (r.plr < dv.minPlr - 0.5)
             add (Suggestion::loudness, 2, juce::String::fromUTF8 ("Master trop écrasé"),
-                 juce::String::fromUTF8 ("PLR de ") + juce::String (r.plr, 1) + juce::String::fromUTF8 (" dB : le master perd ses attaques et fatigue. Je redescends le gain du limiteur de 2 dB."),
+                 juce::String::fromUTF8 ("PLR de ") + juce::String (r.plr, 1) + juce::String::fromUTF8 (" dB")
+                 + (dv.vinyl ? juce::String::fromUTF8 (" : pour une gravure vinyle, il faut au moins 9 dB (un master trop dense oblige le graveur à baisser le niveau du disque).") : juce::String::fromUTF8 (" : le master perd ses attaques et fatigue."))
+                 + juce::String::fromUTF8 (" Je redescends le gain du limiteur de 2 dB."),
                  { Change::m ("lim_gain", limGain - 2.0f) }, kModLimit);
-        if (r.tp > -0.8)
+        if (r.tp > dv.ceiling + 0.2)
             add (Suggestion::health, 2, juce::String::fromUTF8 ("Crêtes true peak"),
-                 juce::String::fromUTF8 ("La sortie atteint ") + db1 (r.tp) + juce::String::fromUTF8 (" dBTP : risque de saturation à la conversion et à l'encodage (MP3, AAC). Limitation true peak, plafond à -1 dBTP."),
-                 { Change::m ("lim_tp", 1.0f), Change::m ("lim_ceiling", -1.0f) }, kModLimit);
+                 juce::String::fromUTF8 ("La sortie atteint ") + db1 (r.tp) + juce::String::fromUTF8 (" dBTP : risque de saturation à la conversion et à l'encodage (MP3, AAC). Limitation true peak, plafond de la livraison ") + juce::String (Delivery::name (dv.id)) + ".",
+                 { Change::m ("lim_tp", 1.0f), Change::m ("lim_ceiling", (float) dv.ceiling) }, kModLimit);
         if (r.lowLossDb > 1.5f)
             add (Suggestion::dynamics, 1, juce::String::fromUTF8 ("Le grave s'est tassé"),
                  juce::String::fromUTF8 ("Le grave a perdu ") + db1 (r.lowLossDb) + juce::String::fromUTF8 (" par rapport au médium entre l'entrée et la sortie : le limiteur réagit au kick et à la basse. Je les canalise avant lui (multibande) et je resserre le grave en mono."),

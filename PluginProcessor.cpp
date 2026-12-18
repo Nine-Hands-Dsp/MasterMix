@@ -108,6 +108,7 @@ MasterMixProcessor::MasterMixProcessor()
     for (auto& p : inPeak) p = 0.0f;
     for (auto& p : outPeak) p = 0.0f;
     for (int i = 0; i < kMovable; ++i) order[(size_t) i] = mConsole + i;
+    for (auto& g : moduleGainDb) g = 0.0f;
     trackId = Uuid().toString();
 
     // réglages de départ des moteurs pour le mastering
@@ -318,6 +319,9 @@ void MasterMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     // moteurs : encore calculés 2 s après leur coupure (bascules A / B sans attente), puis remplacés par un retard exact
     for (auto* g : { &gateConsole, &gateOpto, &gateMulti }) g->prepare ((int) (0.4 * sr), maxBlock, sr, 2.0);
     powerSm = pv ("power") > 0.5f ? 1.0 : 0.0; matchSm = 1.0; deltaSm = 0.0;
+    for (auto& k : modK) k.prepare (sr);
+    for (int m = 0; m < numModules; ++m) { modIn[m] = modOut[m] = 0.0; modComp[m] = 1.0; }
+    modMatchWas = false;
     if (refRate > 0.0 && std::abs (refRate - sr) > 0.5) refReload = true;     // référence convertie pour une autre fréquence : à relire
     corrLR = 0; corrLL = corrRR = 1e-9; msM = 1e-9; msS = 0;
     histCount = 0;
@@ -401,9 +405,38 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
 
     //-------------------------------------------------------------- modules (ordre réglable)
     // Un module coupé n'est plus calculé : un retard exact de sa latence le remplace (mm::StageGate).
+    // Gain match par module (avec Gain match, à l'écoute seulement) : la sonie est mesurée avant et après chaque module ;
+    // un module coupé reçoit le gain qu'il donnait, pour juger sa couleur et non son volume.
+    const bool modMatch = ! offline && pv ("mon_match") > 0.5f;
+    if (modMatch && ! modMatchWas) for (auto& k : modK) k.prepare (sr);
+    modMatchWas = modMatch;
+    double kNow[kMovable + 1] {};
+    const double aMod = 1.0 - std::exp (-(double) n / (3.0 * sr)), aCmp = mm::coefMs (60.0, sr);
     float grOpto = 0.0f, grMulti = 0.0f;
-    for (int slot = 0; slot < kMovable; ++slot)
+    for (int slot = 0; slot <= kMovable; ++slot)
     {
+        if (modMatch) kNow[slot] = modK[slot].measure (L, R, n);
+        if (slot > 0)
+        {
+            // module du rang précédent : met à jour son gain (actif) ou l'applique (coupé)
+            const int pm = order[(size_t) slot - 1].load (std::memory_order_relaxed);
+            const bool on = moduleActive (pm);
+            if (modMatch && on && kNow[slot - 1] > 1.0e-7 && kNow[slot] > 1.0e-9)
+            {
+                modIn[pm] += (kNow[slot - 1] - modIn[pm]) * aMod; modOut[pm] += (kNow[slot] - modOut[pm]) * aMod;
+                if (modIn[pm] > 1.0e-9) moduleGainDb[(size_t) pm] = (float) jlimit (-12.0, 12.0, 10.0 * std::log10 (modOut[pm] / modIn[pm]));
+            }
+            const double tg = modMatch && ! on ? mm::dbToGain (moduleGainDb[(size_t) pm].load (std::memory_order_relaxed)) : 1.0;
+            if (tg != 1.0 || std::abs (modComp[pm] - 1.0) > 1.0e-5)
+            {
+                double g = modComp[pm];
+                for (int i = 0; i < n; ++i) { g += (tg - g) * aCmp; L[i] = (float) (L[i] * g); R[i] = (float) (R[i] * g); }
+                modComp[pm] = g;
+                if (modMatch) kNow[slot] *= g * g;
+            }
+            else modComp[pm] = 1.0;
+        }
+        if (slot == kMovable) break;
         switch (order[(size_t) slot].load (std::memory_order_relaxed))
         {
             case mConsole:
@@ -840,8 +873,20 @@ bool MasterMixProcessor::pollAnalysis()
         suggestionsAreMaster = false; mixSuggestions.clear();
         if (r.valid) analyzer.inputReport = r;        // écrit ici (thread de messages) : l'interface et le rapport le lisent sur ce même thread
     }
-    if (r.isOutput) suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs, &analyzer.inputReport);
-    else suggestions = mm::adviseMix (r, &targetLufs);
+    if (r.isOutput)
+    {
+        suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs, &analyzer.inputReport, delivery());
+        // contrôle qualité avant livraison : un résumé en fin de liste, le détail dans Rapport > Contrôle qualité et dans la fiche PDF
+        const auto qc = qualityCheck();
+        int bad = 0, worst = 0; StringArray names;
+        for (auto& q : qc) if (q.state > 0) { ++bad; worst = jmax (worst, q.state); names.add (q.name.toLowerCase()); }
+        mm::Suggestion x; x.area = mm::Suggestion::health; x.severity = worst; x.module = mm::kModLimit; x.origin = 3;
+        x.title = String::fromUTF8 ("Contrôle qualité ") + mm::Delivery::name (destination.load()) + " : " + String ((int) qc.size() - bad) + " points sur " + String ((int) qc.size());
+        x.detail = bad == 0 ? String::fromUTF8 ("Tous les points de contrôle sont conformes : le master peut être livré.")
+                            : String::fromUTF8 ("À revoir : ") + names.joinIntoString (", ") + String::fromUTF8 (". Détail dans Rapport > Contrôle qualité avant livraison.");
+        suggestions.push_back (x);
+    }
+    else suggestions = mm::adviseMix (r, &targetLufs, delivery());
     ++analysisGeneration;
     return true;
 }
@@ -902,7 +947,8 @@ void MasterMixProcessor::applySuggestion (int index, bool record)
         // ont déjà arrondi les crêtes, l'EQ et la couleur ont déplacé le niveau) : son gain et la sonie visée en sortent.
         std::vector<float> chain;
         const double mean = chainGains (&chain);
-        const auto plan = mm::planVolume (analyzer.inputReport, chain.empty() ? nullptr : &chain);
+        const auto lm = mm::MixReport::LimModel::forStyle ((int) pv ("lim_style"));
+        const auto plan = mm::planVolume (analyzer.inputReport, chain.empty() ? nullptr : &chain, &lm, delivery());
         if (plan.ok && ! chain.empty())
         {
             setParam ("lim_gain", (float) jlimit (-12.0, 30.0, plan.gain));
@@ -1070,6 +1116,7 @@ void MasterMixProcessor::loadFactoryPreset (int)
     forceMasterToSubs();
     eq.phaseMode = qmix::linearPhase;
     for (int b = 0; b < qmix::kNumBands; ++b) if (eq.bandValues (b).used) eq.deleteBand (b);
+    for (auto& g : moduleGainDb) g = 0.0f;
     currentPreset = 0;
     presetName = "Neutre";
     presetDirty = false;
@@ -1144,7 +1191,9 @@ void MasterMixProcessor::switchAB (int slot)
 void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
 {
     ValueTree t ("MASTERMIX");
-    t.appendChild (saveFullTree(), nullptr);
+    // pendant une écoute « avant », ce sont les réglages actuels (mis de côté) qui sont enregistrés
+    t.appendChild (comparing.load() && compareState.isValid() ? compareState.createCopy() : saveFullTree(), nullptr);
+    t.setProperty ("destination", destination.load(), nullptr);
     const int other = 1 - abSlot.load();
     if (abState[other].isValid()) { ValueTree ab ("AB"); ab.appendChild (abState[other].createCopy(), nullptr); t.appendChild (ab, nullptr); }
     t.setProperty ("abSlot", abSlot.load(), nullptr);
@@ -1185,6 +1234,8 @@ void MasterMixProcessor::setStateInformation (const void* data, int size)
         if (o.isValid()) abState[1 - abSlot.load()] = o.createCopy();
     }
     uiSizeIdx = -1;   // NINEHANDS_SIZE_SESSION : la fenetre rouvre a la taille par defaut du plugin (taille de l'instance gardee pendant la session seulement)
+    comparing = false; compareState = {};
+    destination = jlimit (0, mm::Delivery::kCount - 1, (int) t.getProperty ("destination", 0));
     glowIdx = jlimit (0, 3, (int) t.getProperty ("glow", 2));
     targetIdx = (int) t.getProperty ("target", 0);
     selectedModule = jlimit (0, (int) numModules - 1, (int) t.getProperty ("selected", (int) mEq));
@@ -1249,6 +1300,7 @@ void MasterMixProcessor::bandSolo (float* L, float* R, int n, int band)
 //==============================================================================
 void MasterMixProcessor::pushHistory (const String& label)
 {
+    endCompare();
     Snapshot sn;
     sn.label = label; sn.when = Time::getCurrentTime(); sn.state = saveFullTree();
     for (auto& x : suggestions) sn.applied.push_back (x.applied);
@@ -1258,6 +1310,7 @@ void MasterMixProcessor::pushHistory (const String& label)
 
 bool MasterMixProcessor::undo()
 {
+    endCompare();
     if (history.empty()) return false;
     auto sn = std::move (history.back());
     history.pop_back();
@@ -1294,26 +1347,76 @@ std::vector<mm::Suggestion> MasterMixProcessor::referenceAdvice() const
     auto add = [&] (mm::Suggestion::Area a, int sev, String t, String d, std::vector<mm::Change> c, int mod)
     { mm::Suggestion x; x.area = a; x.severity = sev; x.title = String::fromUTF8 ("Référence : ") + t; x.detail = d; x.changes = std::move (c); x.module = mod; x.origin = 1; out.push_back (x); };
     const String what = haveOut ? String::fromUTF8 ("le master") : String::fromUTF8 ("le mix"), whose = haveOut ? String::fromUTF8 ("du master") : String::fromUTF8 ("du mix");
-    // tonalité générale : pente du spectre (le plateau Baxandall de 4 dB incline d'environ 1 dB par octave)
-    const double dSlope = rf.slope - cur.slope;
-    if (std::abs (dSlope) > 0.5)
-        add (mm::Suggestion::tone, 1, dSlope > 0 ? String::fromUTF8 ("plus brillante") : String::fromUTF8 ("plus sombre"),
-             String::fromUTF8 ("La référence penche à ") + String (rf.slope, 1) + String::fromUTF8 (" dB/octave, ") + what + String::fromUTF8 (" à ") + String (cur.slope, 1)
-             + String::fromUTF8 (". J'incline la tonalité d'autant, sans toucher à vos corrections précises."),
-             { mm::Change::m ("tone_tilt", (float) jlimit (-6.0, 6.0, pv ("tone_tilt") + jlimit (-3.0, 3.0, dSlope * 4.0))), mm::Change::m ("eq_on", 1.0f) }, mm::kModEq);
-    auto zone = [&] (int z, const char* nom, std::function<std::vector<mm::Change> (float)> fix)
+    // Courbe de correspondance : écart des deux spectres (calés entre 200 Hz et 8 kHz, lissés sur une octave), ramené à
+    // une inclinaison de la tonalité puis à cinq cloches larges au plus. 60 % du chemin, 3 dB par bande au maximum :
+    // le reste se juge à l'oreille, en écoute à volume égal.
     {
-        const float d = rf.zoneDev[(size_t) z] - cur.zoneDev[(size_t) z];
-        if (std::abs (d) < 2.0f) return;
-        add (mm::Suggestion::tone, std::abs (d) > 4.0f ? 1 : 0, String::fromUTF8 (nom) + (d > 0 ? String::fromUTF8 (" plus présent") : String::fromUTF8 (" plus discret")),
-             String::fromUTF8 ("Par rapport à sa propre tendance, la référence a ") + mm::db1 (d) + String::fromUTF8 (" de plus dans cette zone que ") + what
-             + String::fromUTF8 (". Je fais la moitié du chemin : le reste se juge à l'oreille, en écoute à volume égal."),
-             fix (d * 0.5f), mm::kModEq);
-    };
-    zone (1, "grave", [] (float g) { return std::vector<mm::Change> { mm::Change::more (qmix::bell, 90.0f, jlimit (-3.0f, 3.0f, g), 0.8f) }; });
-    zone (2, "bas médium", [] (float g) { return std::vector<mm::Change> { mm::Change::more (qmix::bell, 300.0f, jlimit (-3.0f, 3.0f, g), 1.0f, qmix::mid) }; });
-    zone (4, "présence", [] (float g) { return std::vector<mm::Change> { mm::Change::more (qmix::bell, 3000.0f, jlimit (-2.5f, 2.5f, g), 0.9f) }; });
-    zone (6, "air", [this] (float g) { return std::vector<mm::Change> { mm::Change::m ("tone_air", jlimit (-6.0f, 6.0f, pv ("tone_air") + jlimit (-3.0f, 3.0f, g))), mm::Change::m ("eq_on", 1.0f) }; });
+        const int NB = mm::MixReport::kBands;
+        auto fOf = [] (int b) { return mm::MixReport::bandHz (b); };
+        double mr = 0, mc = 0; int c = 0;
+        for (int b = 0; b < NB; ++b) if (fOf (b) >= 200 && fOf (b) <= 8000) { mr += rf.ltas[(size_t) b]; mc += cur.ltas[(size_t) b]; ++c; }
+        mr /= jmax (1, c); mc /= jmax (1, c);
+        std::vector<double> d ((size_t) NB, 0.0), raw ((size_t) NB, 0.0);
+        const double fMax = jmin (16000.0, sr * 0.4);
+        for (int b = 0; b < NB; ++b) raw[(size_t) b] = (rf.ltas[(size_t) b] - mr) - (cur.ltas[(size_t) b] - mc);
+        for (int b = 0; b < NB; ++b)
+        {
+            double a = 0; int k = 0;
+            for (int q = b - 3; q <= b + 3; ++q) if (q >= 0 && q < NB && fOf (q) >= 35 && fOf (q) <= fMax) { a += raw[(size_t) q]; ++k; }
+            d[(size_t) b] = (fOf (b) >= 40 && fOf (b) <= fMax && k > 0) ? 0.6 * a / k : 0.0;
+        }
+        double before = 0; int nb = 0;
+        for (int b = 0; b < NB; ++b) if (fOf (b) >= 40 && fOf (b) <= fMax) { before += d[(size_t) b] * d[(size_t) b]; ++nb; }
+        before = std::sqrt (before / jmax (1, nb)) / 0.6;
+        const std::vector<double> want = d;                    // correction voulue (60 % de l'écart lissé)
+        std::vector<mm::Change> ch;
+        // 1. inclinaison (Baxandall) : pente de l'écart entre 200 Hz et 8 kHz
+        {
+            double sx = 0, sy = 0, sxx = 0, sxy = 0; int m = 0;
+            for (int b = 0; b < NB; ++b) { const double f = fOf (b); if (f < 200 || f > 8000) continue; const double x = std::log2 (f / 1000.0); sx += x; sy += d[(size_t) b]; sxx += x * x; sxy += x * d[(size_t) b]; ++m; }
+            const double sl = (m * sxy - sx * sy) / jmax (1e-9, m * sxx - sx * sx);
+            const double tilt = jlimit (-3.0, 3.0, sl * 4.0);
+            if (std::abs (tilt) >= 0.4)
+            {
+                mm::Biquad lo, hi; lo.lowShelf1 (250.0, -tilt * 0.5, sr); hi.highShelf1 (4000.0, tilt * 0.5, sr);
+                for (int b = 0; b < NB; ++b) if (fOf (b) < sr * 0.45) d[(size_t) b] -= 10.0 * std::log10 (lo.mag2 (fOf (b), sr) * hi.mag2 (fOf (b), sr));
+                ch.push_back (mm::Change::m ("tone_tilt", (float) jlimit (-6.0, 6.0, pv ("tone_tilt") + tilt)));
+            }
+        }
+        // 2. cloches larges sur ce qui reste, de la plus grande à la plus petite
+        int bells = 0;
+        for (int it = 0; it < 5; ++it)
+        {
+            int bb = -1; double best = 0.8;
+            for (int b = 0; b < NB; ++b) if (fOf (b) >= 40 && fOf (b) <= fMax && std::abs (d[(size_t) b]) > best) { best = std::abs (d[(size_t) b]); bb = b; }
+            if (bb < 0) break;
+            const double g = jlimit (-3.0, 3.0, d[(size_t) bb]);
+            int lo = bb, hi = bb;
+            while (lo > 0 && d[(size_t) lo - 1] * g > 0 && std::abs (d[(size_t) lo - 1]) > 0.5 * std::abs (g)) --lo;
+            while (hi < NB - 1 && d[(size_t) hi + 1] * g > 0 && std::abs (d[(size_t) hi + 1]) > 0.5 * std::abs (g)) ++hi;
+            const double oct = jlimit (0.5, 3.0, (hi - lo + 1) / 6.0), q = jlimit (0.45, 2.5, std::sqrt (std::pow (2.0, oct)) / (std::pow (2.0, oct) - 1.0));
+            const double f = fOf (bb);
+            const auto des = qmix::designAnalog (qmix::bell, f, g, q, 3);
+            for (int b = 0; b < NB; ++b) d[(size_t) b] -= 10.0 * std::log10 (jmax (1e-12, qmix::analogMag2 (des, fOf (b))));
+            ch.push_back (mm::Change::more (qmix::bell, (float) f, (float) g, (float) q));
+            ++bells;
+        }
+        // écart restant après la correction posée : écart lissé - (correction voulue - ce que les bandes n'ont pas su suivre)
+        double after = 0;
+        for (int b = 0; b < NB; ++b) if (fOf (b) >= 40 && fOf (b) <= fMax) { const double rest = want[(size_t) b] / 0.6 - (want[(size_t) b] - d[(size_t) b]); after += rest * rest; }
+        after = std::sqrt (after / jmax (1, nb));
+        if (! ch.empty())
+        {
+            ch.push_back (mm::Change::m ("eq_on", 1.0f));
+            add (mm::Suggestion::tone, before > 2.5 ? 1 : 0, String::fromUTF8 ("courbe de correspondance"),
+                 String::fromUTF8 ("Les spectres ") + whose + String::fromUTF8 (" et de la référence s'écartent de ") + String (before, 1)
+                 + String::fromUTF8 (" dB en moyenne (40 Hz - 16 kHz, lissés sur une octave). ")
+                 + (ch.front().kind == mm::Change::master ? String::fromUTF8 ("J'incline la tonalité et je pose ") : String::fromUTF8 ("Je pose "))
+                 + String (bells) + String::fromUTF8 (bells > 1 ? " cloches larges" : " cloche large") + String::fromUTF8 (" dans l'EQ, pour 60 % du chemin (3 dB par bande au plus) : écart prévu ensuite ")
+                 + String (after, 1) + String::fromUTF8 (" dB. Le reste se juge à l'oreille, en écoute à volume égal ; relancez « Contrôler le master » puis ce rapprochement pour affiner."),
+                 ch, mm::kModEq);
+        }
+    }
     // largeur
     const float dSide = rf.sideDb - cur.sideDb;
     if (std::abs (dSide) > 2.5f)
@@ -1460,4 +1563,123 @@ String MasterMixProcessor::savedEngineer() { return engineerFile().loadFileAsStr
 void MasterMixProcessor::setSavedEngineer (const String& n)
 {
     auto f = engineerFile(); f.getParentDirectory().createDirectory(); f.replaceWithText (n.trim());
+}
+
+//==============================================================================
+//  Référence : écart moyen des spectres (dB), calés entre 200 Hz et 8 kHz, lissés sur une octave, 40 Hz - 16 kHz
+//==============================================================================
+double MasterMixProcessor::referenceDistance() const
+{
+    if (! refAnalysed.load()) return -1.0;
+    const auto& cur = outputReport.valid ? outputReport : analyzer.inputReport;
+    if (! cur.valid) return -1.0;
+    const int NB = mm::MixReport::kBands;
+    double mr = 0, mc = 0; int c = 0;
+    for (int b = 0; b < NB; ++b) { const double f = mm::MixReport::bandHz (b); if (f >= 200 && f <= 8000) { mr += refReport.ltas[(size_t) b]; mc += cur.ltas[(size_t) b]; ++c; } }
+    mr /= jmax (1, c); mc /= jmax (1, c);
+    const double fMax = jmin (16000.0, sr * 0.4);
+    double e = 0; int n = 0;
+    for (int b = 0; b < NB; ++b)
+    {
+        if (mm::MixReport::bandHz (b) < 40 || mm::MixReport::bandHz (b) > fMax) continue;
+        double a = 0; int k = 0;
+        for (int q = b - 3; q <= b + 3; ++q)
+            if (q >= 0 && q < NB && mm::MixReport::bandHz (q) >= 35 && mm::MixReport::bandHz (q) <= fMax) { a += (refReport.ltas[(size_t) q] - mr) - (cur.ltas[(size_t) q] - mc); ++k; }
+        if (k > 0) { e += (a / k) * (a / k); ++n; }
+    }
+    return n > 0 ? std::sqrt (e / n) : -1.0;
+}
+
+//==============================================================================
+//  Avant / après
+//==============================================================================
+bool MasterMixProcessor::toggleCompare()
+{
+    if (comparing.load()) { endCompare(); return true; }
+    if (history.empty()) return false;
+    compareState = saveFullTree();
+    loadFullTree (history.back().state, true);
+    comparing = true;
+    return true;
+}
+
+void MasterMixProcessor::endCompare()
+{
+    if (! comparing.exchange (false)) return;
+    if (compareState.isValid()) loadFullTree (compareState, true);
+    compareState = {};
+}
+
+//==============================================================================
+//  Livraison et contrôle qualité
+//==============================================================================
+void MasterMixProcessor::applyDestination (int d)
+{
+    d = jlimit (0, mm::Delivery::kCount - 1, d);
+    pushHistory (String::fromUTF8 ("Avant livraison ") + mm::Delivery::name (d));
+    destination = d;
+    const auto dv = mm::Delivery::get (d);
+    setParam ("lim_on", 1.0f); setParam ("lim_tp", 1.0f);
+    setParam ("lim_ceiling", (float) dv.ceiling);
+    setParam ("lim_dither", dv.ditherBits == 16 ? 1.0f : 2.0f);
+    if (dv.vinyl) { setParam ("st_on", 1.0f); setParam ("st_mono", jmax (pv ("st_mono"), 150.0f)); setParam ("st_slope", 1.0f); }
+    presetDirty = true;
+}
+
+std::vector<MasterMixProcessor::QcItem> MasterMixProcessor::qualityCheck() const
+{
+    std::vector<QcItem> q;
+    const auto& r = outputReport;
+    if (! r.valid) return q;
+    const auto dv = delivery();
+    auto add = [&q] (String n, String v, int st, String adv) { q.push_back ({ n, v, adv, st }); };
+    auto U = [] (const char* t) { return String::fromUTF8 (t); };
+    add (U ("Crêtes true peak"), String (r.tp, 2) + " dBTP", r.tp <= dv.ceiling + 0.05 ? 0 : 2, U ("Plafond de la livraison : ") + String (dv.ceiling, 1) + U (" dBTP, limiteur en true peak."));
+    {
+        const float ct = codecTpLast.load();
+        if (ct > -150.0f) add (U ("Crêtes après codec"), String (ct, 2) + " dBTP (" + codecName (codecLast.load()) + ")", ct <= -0.05f ? 0 : 1, U ("L'encodage dépasse 0 dBTP : baisser le plafond de 0,5 dB."));
+        else add (U ("Crêtes après codec"), U ("non mesuré"), dv.id == 0 ? 1 : 0, U ("Écouter une fois avec Codec (MP3 ou AAC) pour mesurer les crêtes après encodage."));
+    }
+    add (U ("Écrêtage"), r.clipped == 0 ? U ("aucun") : String (r.clipped) + U (" passages"), r.clipped == 0 ? 0 : 2, U ("Des échantillons restent collés au maximum : baisser le plafond ou le gain du limiteur."));
+    add (U ("Marge crête / sonie"), String (r.plr, 1) + " dB", r.plr >= dv.minPlr ? 0 : r.plr >= dv.minPlr - 1.0 ? 1 : 2, U ("Au moins ") + String (dv.minPlr, 0) + U (" dB pour cette livraison : redescendre le gain du limiteur."));
+    add (U ("Travail du limiteur"), String (r.limGrAvg, 1) + U (" dB en moyenne"), r.limGrAvg <= 3.5f ? 0 : r.limGrAvg <= 4.5f ? 1 : 2, U ("Au-delà de 4 dB l'écrasement s'entend : rendre du gain au limiteur."));
+    add (U ("Écoute en mono"), U ("perte de ") + String (r.monoLossDb, 1) + " dB", r.monoLossDb <= 4.0f ? 0 : r.monoLossDb <= 6.0f ? 1 : 2, U ("Resserrer l'image ou corriger la phase au mixage."));
+    add (U ("Grave centré"), U ("corrélation ") + String (r.lowCorr, 2), r.lowCorr >= (dv.vinyl ? 0.9f : 0.6f) ? 0 : dv.vinyl ? 2 : 1,
+         dv.vinyl ? U ("Gravure : le grave doit être mono sous 150 Hz (filtre elliptique 24 dB/oct).") : U ("Basses en mono par filtre elliptique."));
+    add (U ("Balance gauche / droite"), mm::db1 (r.balanceDb), std::abs (r.balanceDb) <= 1.0f ? 0 : 1, U ("Un canal domine : à valider à l'oreille, recentrer à la balance d'entrée."));
+    add (U ("Composante continue"), r.dc <= 0.005f ? U ("aucune") : U ("présente"), r.dc <= 0.005f ? 0 : 1, U ("Activer le filtre DC du limiteur."));
+    {
+        const int dith = (int) pv ("lim_dither");
+        const bool ok = dv.ditherBits == 16 ? dith == 1 : dith != 1;
+        add (U ("Dither"), dith == 0 ? U ("coupé") : dith == 1 ? U ("16 bits") : U ("24 bits"), ok ? 0 : 1,
+             dv.ditherBits == 16 ? U ("Un fichier 16 bits (CD) demande le dither 16 bits.") : U ("Fichier 24 bits : dither 24 bits ou coupé, pas 16 bits."));
+    }
+    add (U ("Limiteur true peak"), pv ("lim_on") > 0.5f && pv ("lim_tp") > 0.5f ? U ("actif") : U ("coupé"), pv ("lim_on") > 0.5f && pv ("lim_tp") > 0.5f ? 0 : 2, U ("Activer le limiteur et True peak."));
+    if (dv.vinyl)
+    {
+        add (U ("Sibilances (gravure)"), mm::db1 (r.sibilance), r.sibilance <= 8.0f ? 0 : 1, U ("Les « s » durs saturent à la gravure : bande dynamique vers 7 kHz."));
+        add (U ("Haut du spectre (gravure)"), mm::db1 (r.zoneDev[6]), r.zoneDev[6] <= 3.0f ? 0 : 1, U ("Trop d'énergie au-dessus de 10 kHz échauffe la tête de gravure : retirer un peu d'air."));
+    }
+    add (U ("Durée contrôlée"), String ((int) std::round (r.seconds)) + " s", r.seconds >= 45.0 ? 0 : 1, U ("Contrôler le master sur le titre entier avant de livrer."));
+    {
+        const bool mon = pv ("mon_match") > 0.5f || pv ("mon_delta") > 0.5f || pv ("mon_ref") > 0.5f || (int) pv ("mon_listen") > 0 || soloModule.load() >= 0 || soloBand.load() >= 0 || codecMode.load() > 0;
+        add (U ("Écoutes de contrôle"), mon ? U ("en service") : U ("coupées"), mon ? 1 : 0, U ("Ignorées en rendu hors temps réel ; à couper pour un rendu en temps réel."));
+    }
+    return q;
+}
+
+std::vector<mm::Suggestion> MasterMixProcessor::qualityAdvice() const
+{
+    std::vector<mm::Suggestion> out;
+    const auto qc = qualityCheck();
+    auto add = [&out] (int sev, String t, String d) { mm::Suggestion x; x.area = mm::Suggestion::health; x.severity = sev; x.title = t; x.detail = d; x.module = mm::kModLimit; x.origin = 3; out.push_back (x); };
+    if (qc.empty()) { add (1, String::fromUTF8 ("Contrôle qualité : à faire"), String::fromUTF8 ("Lancez d'abord « Contrôler le master » sur le titre entier.")); return out; }
+    int bad = 0;
+    for (auto& q : qc) if (q.state > 0) { ++bad; add (q.state, String::fromUTF8 ("Qualité : ") + q.name + " (" + q.value + ")", q.advice); }
+    mm::Suggestion x; x.area = mm::Suggestion::health; x.severity = 0; x.module = mm::kModLimit; x.origin = 3;
+    x.title = String::fromUTF8 ("Contrôle qualité ") + mm::Delivery::name (destination.load()) + " : " + String ((int) qc.size() - bad) + " points sur " + String ((int) qc.size());
+    StringArray ok; for (auto& q : qc) if (q.state == 0) ok.add (q.name.toLowerCase() + " " + q.value);
+    x.detail = String::fromUTF8 ("Conformes : ") + ok.joinIntoString (" ; ") + ".";
+    out.insert (out.begin(), x);
+    return out;
 }
