@@ -2,3 +2,7 @@ build/
 build-*/
 *.user
 .DS_Store
+docs/*.pdf
+docs/notice_tmp/
+JUCE/
+dist/

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 //==============================================================================
 //  MasterMix (NINE HANDS | DSP) : étages propres à MasterMix, sans dépendance à JUCE
@@ -112,8 +113,8 @@ namespace mm
         double mag2 (double f, double fs) const
         {
             const double w = 2.0 * kPi * f / fs;
-            const std::complex<double> z1 = std::polar (1.0, -w), z2 = z1 * z1;
-            return std::norm ((b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2));
+            const std::complex<double> e1 = std::polar (1.0, -w), e2 = e1 * e1;
+            return std::norm ((b0 + b1 * e1 + b2 * e2) / (1.0 + a1 * e1 + a2 * e2));
         }
     };
 
@@ -140,7 +141,6 @@ namespace mm
     {
         double fs = 48000, tilt = 0, air = 0, cTilt = 1e9, cAir = 1e9;
         Biquad lo[2], hi[2], airF[2];
-        int count = 0;
         void prepare (double sr) { fs = sr; for (auto* b : { lo, hi, airF }) for (int c = 0; c < 2; ++c) b[c].reset(); cTilt = cAir = 1e9; }
         bool active() const { return std::abs (tilt) > 0.005 || std::abs (air) > 0.005; }
         void process (float* L, float* R, int n, double tiltDb, double airDb)
@@ -176,7 +176,6 @@ namespace mm
 
         double fs = 48000, env = 0, slow = 0, gr = 0, mixS = 1, mkS = 1;
         Biquad hp[2];
-        bool hpOn = false;
         void prepare (double sr) { fs = sr; env = slow = gr = 0; for (auto& h : hp) { h.highPass (90.0, 0.7071, fs); h.reset(); } }
         void process (float* L, float* R, int n, double threshDb, int ratioIdx, int atkIdx, int relIdx, double makeupDb, double mix, bool scHpf)
         {
@@ -256,7 +255,7 @@ namespace mm
     struct Transformer
     {
         enum Type { off = 0, nickel, iron, steel, numTypes };
-        double fs = 48000, dc[2] {}, dcY[2] {}, flux[2] {}, aDc = 0.001, aFlux = 0.01, drv = 0;
+        double fs = 48000, dc[2] {}, dcY[2] {}, flux[2] {}, aDc = 0.001, aFlux = 0.01;
         Biquad lowA[2], lowB[2], top[2];
         int curType = -1;
         void prepare (double sr)
@@ -312,13 +311,25 @@ namespace mm
         static const char* name (int t) { static const char* n[numTypes] = { "Off", "Nickel", "Iron", "Steel" }; return n[std::clamp (t, 0, numTypes - 1)]; }
     };
 
+    //------------------------------------------------------------------ passe-bas de Butterworth d'ordre 8 (anti-repliement avant de réduire la fréquence d'échantillonnage)
+    struct Butter8
+    {
+        Biquad s[4];
+        void design (double fc, double fs)
+        {
+            static const double qs[4] = { 0.5097955791, 0.6013448869, 0.8999762231, 2.5629154477 };
+            for (int k = 0; k < 4; ++k) { s[k].lowPass (fc, qs[k], fs); s[k].reset(); }
+        }
+        inline double tick (double v) noexcept { for (auto& b : s) v = b.tick (v); return v; }
+    };
+
     //------------------------------------------------------------------ écoute codec (simulation)
     // Ce n'est pas un encodeur : il reproduit ce qui fait monter les crêtes à l'encodage, la coupure raide du haut
     // du spectre (passe-bas de Butterworth d'ordre 8) qui fait
     // osciller le signal autour des crêtes déjà limitées. MP3 128 kb/s : coupure vers 16 kHz ; AAC 256 kb/s : 19,5 kHz.
     struct CodecSim
     {
-        Biquad lp[2][4];
+        Butter8 lp[2];
         int mode = -1; double fs = 48000; bool bypass = true;
         void prepare (double sr) { fs = sr; mode = -1; }
         void design (int m)
@@ -326,21 +337,13 @@ namespace mm
             mode = m;
             const double fc = m == 1 ? 16000.0 : 19500.0;
             bypass = m == 0 || fc > fs * 0.45;
-            static const double qs[4] = { 0.5097955791, 0.6013448869, 0.8999762231, 2.5629154477 };   // Butterworth d'ordre 8
-            for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) { lp[c][k].lowPass (fc, qs[k], fs); lp[c][k].reset(); }
+            for (auto& f : lp) f.design (fc, fs);
         }
         void process (float* L, float* R, int n, int m)
         {
             if (m != mode) design (m);
             if (bypass) return;
-            float* ch[2] = { L, R };
-            for (int c = 0; c < 2; ++c)
-                for (int i = 0; i < n; ++i)
-                {
-                    double v = ch[c][i];
-                    for (int k = 0; k < 4; ++k) v = lp[c][k].tick (v);
-                    ch[c][i] = (float) v;
-                }
+            for (int i = 0; i < n; ++i) { L[i] = (float) lp[0].tick (L[i]); R[i] = (float) lp[1].tick (R[i]); }
         }
     };
 
@@ -400,12 +403,14 @@ namespace mm
     //------------------------------------------------------------------ imageur stéréo
     struct Imager
     {
-        double fs = 48000, w = 1, aS = 0.001, curF = -1; int curOrder = -1;
+        double fs = 48000, w = 1, aS = 0.001, curF = -1, amt = 0, aOn = 0.004; int curOrder = -1;
         Biquad hp1, hp2;
-        void prepare (double sr) { fs = sr; aS = coefMs (30.0, fs); curF = -1; hp1.reset(); hp2.reset(); }
+        void prepare (double sr) { fs = sr; aS = coefMs (30.0, fs); aOn = 1.0 / std::max (16.0, 0.005 * fs); curF = -1; amt = 0; hp1.reset(); hp2.reset(); }
         // width 0..2, monoHz <= 20 : pas de basses en mono ; order 0 = 12 dB/oct, 1 = 24 dB/oct
-        void process (float* L, float* R, int n, double width, double monoHz, int order)
+        // on : interrupteur du module ; la mise en route et la coupure se font en fondu (5 ms), sans saut
+        void process (float* L, float* R, int n, double width, double monoHz, int order, bool on)
         {
+            if (! on && amt <= 0.0) return;
             const bool mono = monoHz > 20.5;
             if (mono && (std::abs (monoHz - curF) > 0.01 || order != curOrder))
             {
@@ -416,12 +421,70 @@ namespace mm
             for (int i = 0; i < n; ++i)
             {
                 w += (width - w) * aS;
-                const double m = 0.5 * (L[i] + R[i]);
-                double s = 0.5 * (L[i] - R[i]);
+                amt = std::clamp (amt + (on ? aOn : -aOn), 0.0, 1.0);
+                const double m = 0.5 * (L[i] + R[i]), s0 = 0.5 * (L[i] - R[i]);
+                double s = s0;
                 if (mono) s = hp2.tick (hp1.tick (s));
-                s *= w;
+                s = s0 + (s * w - s0) * amt;
                 L[i] = (float) (m + s); R[i] = (float) (m - s);
             }
         }
+    };
+
+    //------------------------------------------------------------------ étage coupé = retard exact
+    // Un étage coupé (moteur d'un module, suréchantillonnage des étages analogiques) n'est plus calculé : il est
+    // remplacé par un retard d'un nombre entier d'échantillons égal à sa latence. Le son qui le traverse est alors
+    // rigoureusement intact (au bit près) et le processeur ne travaille pas pour rien.
+    //   store()  : mémorise l'entrée de l'étage (toujours)
+    //   begin()  : dit s'il faut calculer l'étage sur ce bloc ; « restarted » = il redémarre après un arrêt
+    //   finish() : sortie = étage, retard, ou fondu entre les deux (5 ms) ; au redémarrage, la sortie de l'étage
+    //              n'est prise qu'une fois ses propres retards remplis de son frais (latence + marge)
+    struct StageGate
+    {
+        std::vector<float> ring[2];
+        int mask = 0, wp = 0, hold = 0, fadeLen = 256, idle = 0, idleMax = 0;
+        double mix = 1.0;
+        bool run = true, restarted = false;
+        void prepare (int maxDelay, int maxBlock, double fs, double idleSeconds = 0.0)
+        {
+            int sz = 1; while (sz < maxDelay + maxBlock + 64) sz <<= 1;
+            for (auto& r : ring) r.assign ((size_t) sz, 0.0f);
+            mask = sz - 1; wp = 0; hold = 0; idle = 0;
+            fadeLen = std::max (16, (int) (0.005 * fs)); idleMax = (int) (idleSeconds * fs);
+            run = true; mix = 1.0; restarted = false;
+        }
+        int capacity() const { return mask + 1; }
+        void store (const float* L, const float* R, int n)
+        {
+            for (int i = 0; i < n; ++i) { const int k = (wp + i) & mask; ring[0][(size_t) k] = L[i]; ring[1][(size_t) k] = R[i]; }
+            wp = (wp + n) & mask;
+        }
+        // want : l'étage est demandé ; il reste calculé « idleSeconds » après sa coupure (bascules rapides sans attente)
+        bool begin (bool want, int n, int latency)
+        {
+            restarted = false;
+            if (latency + n + 32 > capacity()) want = true;                 // retard plus long que la mémoire : étage toujours calculé
+            if (want) idle = 0; else idle = std::min (idle + n, idleMax + 1);
+            keep = want || idle <= idleMax;
+            if (keep && ! run) { run = true; restarted = true; hold = latency + 32; mix = 0.0; }
+            return run;
+        }
+        void finish (float* L, float* R, int n, int latency)
+        {
+            if (run && keep && mix >= 1.0 && hold <= 0) return;             // régime établi : la sortie de l'étage, telle quelle
+            const double step = 1.0 / fadeLen;
+            for (int i = 0; i < n; ++i)
+            {
+                const int k = (wp - n + i - latency) & mask;
+                const float dl = ring[0][(size_t) k], dr = ring[1][(size_t) k];
+                if (! run) { L[i] = dl; R[i] = dr; continue; }
+                if (hold > 0) { --hold; L[i] = dl; R[i] = dr; continue; }
+                mix = std::clamp (mix + (keep ? step : -step), 0.0, 1.0);
+                L[i] = (float) (dl + (L[i] - dl) * mix); R[i] = (float) (dr + (R[i] - dr) * mix);
+            }
+            if (! keep && mix <= 0.0) run = false;
+        }
+    private:
+        bool keep = true;
     };
 }

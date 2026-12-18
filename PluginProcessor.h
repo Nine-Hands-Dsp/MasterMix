@@ -92,10 +92,10 @@ public:
     std::atomic<int> latencyNow { 0 };
 
     //------------------------------------------------------------------ morceau de référence (A/B à volume égal)
-    bool loadReference (const juce::File& f, juce::String& error);           // thread de messages
+    bool loadReference (const juce::File& f, juce::String& error);           // thread de messages ; lecture et analyse en arrière-plan
     void clearReference();
     juce::String referenceName() const { const juce::SpinLock::ScopedLockType l (refLock); return refName; }
-    bool hasReference() const { return refReady.load(); }
+    bool hasReference() const { return refReady.load() || refLoading.load(); }
     std::atomic<float> refLufs { -200.0f };
 
     //------------------------------------------------------------------ analyse du mix et suggestions
@@ -106,7 +106,10 @@ public:
     bool pollAnalysis();                                     // thread de messages : true quand de nouvelles suggestions sont prêtes
     void applySuggestion (int index, bool record = true);
     void applyAll();
-    double predictChainDb() const;                          // sonie ajoutée / retirée par la chaîne actuelle avant le limiteur (dB)
+    // sonie ajoutée / retirée par la chaîne réglée à cet instant avant le limiteur (dB) ; perBlock : son gain bloc par bloc
+    // (blocs de 2,5 ms du mix analysé), pour rejouer le limiteur derrière elle
+    double chainGains (std::vector<float>* perBlock) const;
+    double predictChainDb() const { return chainGains (nullptr); }
     static constexpr int kAnalogOs = 2;                     // étages VCA / Vari-Mu / transfo / bande : 2^2 = 4x
     int  analysisGeneration = 0;
     float targetLufs = -200.0f;                              // sonie visée par la dernière analyse du mix
@@ -126,6 +129,9 @@ public:
     static const char* codecName (int m);
     std::atomic<float> codecTp { -200.0f };                  // true peak maximal après codec (dBTP)
     bool moduleActive (int m) const;                         // interrupteur du module et solo
+    // Sécurité à l'export : pendant un rendu hors temps réel du DAW, les écoutes de contrôle (niveau égal, delta,
+    // référence, mono / side, codec, module ou bande seule) sont ignorées : elles ne peuvent pas abîmer un export.
+    std::atomic<bool> offlineNow { false };
 
     //------------------------------------------------------------------ référence analysée (comparaison sur l'écran de l'assistant)
     mm::MixReport refReport;                                 // valide quand refAnalysed
@@ -183,19 +189,12 @@ public:
     juce::String presetName { "Neutre" };
 
     //------------------------------------------------------------------ presets
-    struct PresetBand { int type; float freq, gain, q; int place = 0; int slope = 3; };
-    struct FactoryPreset
-    {
-        const char* name;
-        std::vector<std::pair<const char*, float>> values;   // paramètres de MasterMix
-        std::vector<PresetBand> bands;                       // bandes de l'EQ
-        int eqMode = qmix::linearPhase;
-        bool multi = false;
-    };
-    static const std::vector<FactoryPreset>& factoryPresets();
+    // un seul réglage d'usine, « Neutre » : MasterMix part du mix analysé, pas de presets
     void loadFactoryPreset (int index);
     juce::ValueTree saveFullTree() const;
-    void loadFullTree (const juce::ValueTree& t, bool includeUi);
+    // keepListening : annulation, A / B, rechargement d'un PDF : Power et les écoutes (niveau égal, delta, mono, référence)
+    // restent comme ils sont ; à l'ouverture d'un projet, tout est remis comme enregistré
+    void loadFullTree (const juce::ValueTree& t, bool keepListening);
 
     //------------------------------------------------------------------ MIDI Learn (aucun CC par défaut)
     static constexpr int kMaxParams = 96;
@@ -230,9 +229,8 @@ private:
 
     int totalLatency() const;
     juce::MidiBuffer noMidi;
-    juce::AudioBuffer<float> work;
 
-    double sr = 48000.0;
+    double sr = 48000.0, osRate = 192000.0;                // osRate : étages analogiques suréchantillonnés (4x)
     int maxBlock = 512;
     mm::InputStage input;
     mm::ToneStage tone;
@@ -243,6 +241,9 @@ private:
     mm::Imager imager;
     std::unique_ptr<juce::dsp::Oversampling<float>> satOs, compOs;
     int satLatency = 0, compLatency = 0;
+    // étages coupés remplacés par un retard exact : suréchantillonnage des étages analogiques et de la bande,
+    // moteurs de la console, de l'opto et de la multibande (l'EQ et le limiteur restent calculés : analyseur, mesures)
+    mm::StageGate gateCompOs, gateSatOs, gateConsole, gateOpto, gateMulti;
 
     // chemin sec retardé (bypass global, delta, gain match)
     juce::AudioBuffer<float> dry;
@@ -258,7 +259,8 @@ private:
     mutable juce::SpinLock refLock;
     juce::AudioBuffer<float> refBuf;
     juce::String refName;
-    std::atomic<bool> refReady { false };
+    std::atomic<bool> refReady { false }, refLoading { false }, refReload { false };
+    double refRate = 0.0;                                  // fréquence d'échantillonnage à laquelle la référence a été convertie
     int refPos = 0;
     double refSm = 0.0;
 
@@ -276,7 +278,7 @@ private:
     // analyse hors temps réel de la référence
     std::unique_ptr<juce::Thread> refJob;
     mm::MixAnalyzer refAnalyzer;
-    void analyseReference();
+    void startReferenceJob (const juce::File& f);
     void bandSolo (float* L, float* R, int n, int band);   // thread audio
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MasterMixProcessor)
