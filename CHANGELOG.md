@@ -1,7 +1,6 @@
 # MasterMix - historique des modifications
 
 ## 1.6.0 (18 déc. 2026)
-- Demande : « fais ce qu'il faut pour le rendre incontournable » (les cinq pistes proposées à la fin de la 1.5.0).
 - Courbe de correspondance vers la référence (Référence > Rapprocher le master de la référence) : inclinaison de la tonalité + jusqu'à 5 cloches larges, 60 % du chemin, 3 dB par bande au plus ; remplace les retouches par zone. Écart mesuré sur le mix de test : 1,58 dB -> 0,96 -> 0,63 dB en deux passes.
 - Avant / Après : bouton de l'assistant qui fait entendre les réglages d'avant la dernière action mémorisée, puis revient aux réglages actuels. Un projet enregistré pendant l'écoute d'avant garde les réglages actuels.
 - Livraison (Streaming, CD, Vinyle) : règle le plafond, le true peak, le dither et, pour le vinyle, le grave mono sous 150 Hz ; le plan de volume et le contrôle du master utilisent le plafond et la marge de la destination. Enregistrée avec le projet.
@@ -10,7 +9,6 @@
 - Barre de l'assistant réorganisée pour loger Avant / Après et Livraison. Vérifications : argument pro de tools/render.
 
 ## 1.5.0 (18 déc. 2026)
-- Demande : « Analyse ce VST3, corrige les bugs, les codes ne servant à rien, optimise et améliore le concept assistant ainsi que le DSP et moteur audio, trouve ce qui pourrait le rendre incontournable dans le mastering audio professionnel. »
 
 ### Bugs corrigés
 - Analyse faussée dans le grave : une bande d'analyse plus étroite qu'une raie de la FFT (sous 50 Hz) recevait la raie entière, l'infra-grave était surestimé de 2 à 4 dB (« Infra-grave trop chargé » signalé à tort). Chaque raie compte maintenant au prorata de son recouvrement ; un bruit rose donne un spectre plat (zones à 0,0 dB, sub à -0,2 dB).
@@ -42,7 +40,7 @@
 - Vérifications ajoutées à tools/render : arguments safe (sûreté du moteur), plan (précision du plan de volume), bench (charge processeur).
 
 ## 1.4.4 (18 déc. 2026)
-- Demande : « applique toutes tes recommandations » (comparatif GitHub / NAS du 18 déc.) : fusion de la version GitHub et de la version du NAS.
+- Fusion de la version GitHub et de la version du NAS.
 - Repris de GitHub : menu Plugin size > Default size (taille des nouvelles fenêtres), ligne d'état sans scintillement.
 - Repris du NAS : vu-mètres sans scintillement (dernière valeur gardée entre deux paquets audio de REAPER), nom du preset affiché tout de suite au changement de preset, taille de fenêtre gardée pour la session seulement, compilation locale sans git (JUCE local ou archive zip).
 
