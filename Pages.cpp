@@ -554,6 +554,7 @@ public:
     {
         auto* w = new AlertWindow (String::fromUTF8 ("Nouvel album"), String::fromUTF8 ("Nom de l'album (chaque titre de l'album, dans son propre MasterMix, choisit ce même nom) :"), MessageBoxIconType::NoIcon);
         w->addTextEditor ("name", String(), String());
+        if (auto* te = w->getTextEditor ("name")) te->setLookAndFeel (&ed.menuLnf);   // clic droit : menu standard du plugin
         w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
         w->addButton ("Annuler", 0, KeyPress (KeyPress::escapeKey));
         SafePointer<AnalysisPage> safe (this);
