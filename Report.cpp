@@ -105,7 +105,7 @@ MemoryBlock MasterMixProcessor::buildReportPdf (const String& title)
         const std::pair<const char*, String> rows[8] = {
             { "Titre", title }, { "Artiste", info.artist }, { "Album", album }, { "Label", info.label },
             { "Date", Time::getCurrentTime().formatted ("%d/%m/%Y, %Hh%M") }, { "Mastering", info.engineer },
-            { "Référence", haveRef ? referenceName() : String() }, { "Outil", String ("MasterMix ") + JucePlugin_VersionString } };
+            { "Référence", haveRef ? referenceName() : String() }, { "Livraison", String (mm::Delivery::name (destination.load())) + "  ·  MasterMix " + JucePlugin_VersionString } };
         y = Hp - 42 * MMt;
         for (int i = 0; i < 8; ++i)
         {
@@ -318,12 +318,33 @@ MemoryBlock MasterMixProcessor::buildReportPdf (const String& title)
         return yy - 3 * MMt;
     };
     std::vector<mm::Suggestion> mixL, outL, refL, albL;
-    for (auto& s : suggestions) (s.origin == 1 ? refL : s.origin == 2 ? albL : (suggestionsAreMaster ? outL : mixL)).push_back (s);
+    for (auto& s : suggestions) if (s.origin != 3) (s.origin == 1 ? refL : s.origin == 2 ? albL : (suggestionsAreMaster ? outL : mixL)).push_back (s);
     if (suggestionsAreMaster) mixL = mixSuggestions;
     y = suggestionsBlock (y, "Analyse du mix", mixL);
     y = suggestionsBlock (y, String::fromUTF8 ("Contrôle du master"), outL);
     y = suggestionsBlock (y, String::fromUTF8 ("Comparaison à la référence"), refL);
     y = suggestionsBlock (y, "Album", albL);
+
+    // contrôle qualité avant livraison (d'après le dernier contrôle du master)
+    {
+        const auto qc = qualityCheck();
+        if (! qc.empty())
+        {
+            if (y - 18 * MMt - (float) qc.size() * 6.2f * MMt < BOTTOM) y = newPage();
+            y = sec (c, y, String::fromUTF8 ("Contrôle qualité : livraison ") + mm::Delivery::name (destination.load()), atTop (y));
+            for (auto& q : qc)
+            {
+                w.fillColour (q.state == 0 ? GREEN : q.state == 1 ? ORANGE : RED); w.circle (M + 1.5f * MMt, y + 0.9f * MMt, 1 * MMt);
+                w.fillColour (INK); w.text (M + 5 * MMt, y, q.name, 8.8f, Writer::regular);
+                w.text (M + 95 * MMt, y, q.value, 8.8f, Writer::bold, 2);
+                w.fillColour (q.state == 0 ? GREEN : q.state == 1 ? ORANGE : RED);
+                w.text (Wp - M, y, q.state == 0 ? String ("CONFORME") : q.state == 1 ? String::fromUTF8 ("À VÉRIFIER") : String::fromUTF8 ("À CORRIGER"), 7, Writer::bold, 2);
+                w.strokeColour (LINE); w.lineWidth (0.4f); w.line (M, y - 2 * MMt, Wp - M, y - 2 * MMt);
+                y -= 6.2f * MMt;
+            }
+            y -= 5 * MMt;
+        }
+    }
 
     // chaîne
     if (y < 120 * MMt) y = newPage();

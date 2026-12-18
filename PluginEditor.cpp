@@ -869,7 +869,7 @@ void MasterMixEditor::paint (Graphics& g)
     g.drawText ("SORTIE", Rectangle<float> (780 * s, 386 * s, 100 * s, 12 * s), Justification::centredLeft, false);
     g.setColour (col::label);
     g.setFont (font (0, 6.6f * s));
-    g.drawText (String::fromUTF8 ("Écoutes (gain match, delta, mono, réf., solo, codec) : ignorées à l'export hors temps réel"),
+    g.drawText (String::fromUTF8 ("Gain match : aussi par module coupé. Écoutes ignorées à l'export hors temps réel"),
                 Rectangle<float> (430 * s, 386 * s, 320 * s, 12 * s), Justification::centredRight, false);
     // écart à la cible de sonie (rappel)
     {

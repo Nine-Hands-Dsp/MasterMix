@@ -448,24 +448,51 @@ public:
     AnalysisPage (MasterMixEditor& e) : Page (e, MasterMixEditor::kAnalysis)
     {
         animated = true;
-        label ("!ASSISTANT DE MASTERING", { 12, 7, 200, 14 });
-        bAnalyse = chip ("Analyser le mix", { 446, 6, 98, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && ! a.outputMode.load(); },
+        label ("!ASSISTANT", { 12, 7, 76, 14 });
+        bAnalyse = chip ("Analyser le mix", { 458, 6, 88, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && ! a.outputMode.load(); },
                          [this] { toggleCapture (false); });
-        bCheck = chip (String::fromUTF8 ("Contrôler le master"), { 548, 6, 98, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && a.outputMode.load(); },
+        bCheck = chip (String::fromUTF8 ("Contrôler le master"), { 549, 6, 100, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && a.outputMode.load(); },
                        [this] { toggleCapture (true); });
-        bAll = chip ("Tout appliquer", { 650, 6, 92, 17 }, [] { return false; }, [this] { ed.proc.applyAll(); ed.showStatus (String::fromUTF8 ("SUGGESTIONS APPLIQUÉES")); repaint(); });
+        bAll = chip ("Tout appliquer", { 652, 6, 90, 17 }, [] { return false; }, [this] { ed.proc.applyAll(); ed.showStatus (String::fromUTF8 ("SUGGESTIONS APPLIQUÉES")); repaint(); });
         bAnalyse->fontSize = bCheck->fontSize = bAll->fontSize = 8.0f;
-        // outils de séance : annulation, comparaison à la référence, album, rapport
-        bUndo = chip ("Annuler", { 168, 6, 54, 17 }, [] { return false; }, [this] { doUndo(); });
-        bRef = chip (String::fromUTF8 ("Référence"), { 226, 6, 66, 17 }, [this] { return ed.proc.uiRefOverlay.load(); }, [this] { referenceMenu(); });
-        bAlbum = chip ("Album", { 296, 6, 66, 17 }, [this] { return ed.proc.uiAlbum.load(); }, [this] { albumMenu(); });
-        bReport = chip ("Rapport", { 366, 6, 72, 17 }, [] { return false; }, [this] { exportReport(); });
-        for (auto* c : { bUndo, bRef, bAlbum, bReport }) c->fontSize = 8.0f;
+        // outils de séance : annulation, avant / après, comparaison à la référence, album, livraison, rapport
+        bUndo = chip ("Annuler", { 84, 6, 52, 17 }, [] { return false; }, [this] { doUndo(); });
+        bCompare = chip (String::fromUTF8 ("Avant / Après"), { 139, 6, 68, 17 }, [this] { return ed.proc.comparing.load(); }, [this]
+        {
+            if (! ed.proc.toggleCompare()) { ed.showStatus (String::fromUTF8 ("RIEN À COMPARER : AUCUNE ACTION MÉMORISÉE")); return; }
+            ed.showStatus (ed.proc.comparing.load() ? String::fromUTF8 ("ÉCOUTE : ") + ed.proc.undoLabel().toUpperCase() : String::fromUTF8 ("RÉGLAGES ACTUELS"));
+            repaint();
+        });
+        bRef = chip (String::fromUTF8 ("Référence"), { 210, 6, 62, 17 }, [this] { return ed.proc.uiRefOverlay.load(); }, [this] { referenceMenu(); });
+        bAlbum = chip ("Album", { 275, 6, 50, 17 }, [this] { return ed.proc.uiAlbum.load(); }, [this] { albumMenu(); });
+        bDest = chip ("Livraison", { 328, 6, 68, 17 }, [] { return false; }, [this] { deliveryMenu(); });
+        bReport = chip ("Rapport", { 399, 6, 56, 17 }, [] { return false; }, [this] { exportReport(); });
+        for (auto* c : { bUndo, bCompare, bRef, bAlbum, bDest, bReport }) c->fontSize = 8.0f;
         bRef->textFn = [this] { const float pr = ed.proc.refProgress.load(); return ed.proc.hasReference() && ! ed.proc.refAnalysed.load() && pr >= 0.0f && pr < 1.0f
                                     ? String::fromUTF8 ("Réf. ") + String ((int) (pr * 100)) + " %" : String::fromUTF8 ("Référence ▾"); };
         bAlbum->textFn = [] { return String::fromUTF8 ("Album ▾"); };
+        bDest->textFn = [this] { return String (mm::Delivery::name (ed.proc.destination.load())) + String::fromUTF8 (" ▾"); };
         bReport->textFn = [] { return String::fromUTF8 ("Rapport ▾"); };
         bUndo->textFn = [this] { return ed.proc.history.empty() ? String ("Annuler") : String::fromUTF8 ("Annuler ↶"); };
+        bCompare->textFn = [this] { return ed.proc.comparing.load() ? String::fromUTF8 ("Avant ◂") : String::fromUTF8 ("Avant / Après"); };
+    }
+
+    //---------------------------------------------------------------- livraison
+    void deliveryMenu()
+    {
+        PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
+        MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Livraison"), String::fromUTF8 ("Ce que le support impose, pas une cible de sonie"));
+        const int d = ed.proc.destination.load();
+        m.addItem (1, String::fromUTF8 ("Streaming et fichiers : -1 dBTP, 24 bits"), true, d == 0);
+        m.addItem (2, String::fromUTF8 ("CD : -0,3 dBTP, dither 16 bits"), true, d == 1);
+        m.addItem (3, String::fromUTF8 ("Vinyle (pré-master) : grave mono 150 Hz, 9 dB de marge"), true, d == 2);
+        m.showMenuAsync (ed.menuAt(), [this] (int r)
+        {
+            if (r < 1) return;
+            ed.proc.applyDestination (r - 1);
+            ed.showStatus (String::fromUTF8 ("LIVRAISON : ") + String (mm::Delivery::name (r - 1)).toUpperCase());
+            repaint();
+        });
     }
 
     //---------------------------------------------------------------- annulation
@@ -587,9 +614,15 @@ public:
     {
         PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
         MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Rapport de séance"), String::fromUTF8 ("PDF avec la sauvegarde du mastering"));
+        m.addItem (3, String::fromUTF8 ("Contrôle qualité avant livraison"));
+        m.addSeparator();
         m.addItem (1, String::fromUTF8 ("Enregistrer le rapport (PDF)…"));
         m.addItem (2, String::fromUTF8 ("Charger un master (PDF)…"));
-        m.showMenuAsync (ed.menuAt(), [this] (int r) { if (r == 1) ed.openInfoDialog(); else if (r == 2) ed.loadMasterPdf(); });
+        m.showMenuAsync (ed.menuAt(), [this] (int r)
+        {
+            if (r == 1) ed.openInfoDialog(); else if (r == 2) ed.loadMasterPdf();
+            else if (r == 3) { putFirst (ed.proc.qualityAdvice(), 3); ed.showStatus (String::fromUTF8 ("CONTRÔLE QUALITÉ : ") + String (mm::Delivery::name (ed.proc.destination.load())).toUpperCase()); }
+        });
     }
 
     void toggleCapture (bool output)
@@ -811,7 +844,7 @@ public:
     }
 
 private:
-    Chip* bAnalyse = nullptr, *bCheck = nullptr, *bAll = nullptr, *bUndo = nullptr, *bRef = nullptr, *bAlbum = nullptr, *bReport = nullptr;
+    Chip* bAnalyse = nullptr, *bCheck = nullptr, *bAll = nullptr, *bUndo = nullptr, *bRef = nullptr, *bAlbum = nullptr, *bReport = nullptr, *bCompare = nullptr, *bDest = nullptr;
     int scroll = 0;
     StringArray albums;
     double lastAlbumRead = 0; std::vector<MasterMixProcessor::AlbumTrack> albumCache;

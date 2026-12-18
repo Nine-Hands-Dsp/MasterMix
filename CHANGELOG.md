@@ -1,5 +1,14 @@
 # MasterMix - historique des modifications
 
+## 1.6.0 (18 déc. 2026)
+- Demande : « fais ce qu'il faut pour le rendre incontournable » (les cinq pistes proposées à la fin de la 1.5.0).
+- Courbe de correspondance vers la référence (Référence > Rapprocher le master de la référence) : inclinaison de la tonalité + jusqu'à 5 cloches larges, 60 % du chemin, 3 dB par bande au plus ; remplace les retouches par zone. Écart mesuré sur le mix de test : 1,58 dB -> 0,96 -> 0,63 dB en deux passes.
+- Avant / Après : bouton de l'assistant qui fait entendre les réglages d'avant la dernière action mémorisée, puis revient aux réglages actuels. Un projet enregistré pendant l'écoute d'avant garde les réglages actuels.
+- Livraison (Streaming, CD, Vinyle) : règle le plafond, le true peak, le dither et, pour le vinyle, le grave mono sous 150 Hz ; le plan de volume et le contrôle du master utilisent le plafond et la marge de la destination. Enregistrée avec le projet.
+- Contrôle qualité avant livraison : 13 points (15 pour le vinyle) d'après le dernier contrôle du master ; résumé dans la liste, détail dans Rapport > Contrôle qualité, tableau dans la fiche PDF.
+- Gain match par module : avec Gain match, un module coupé garde le niveau qu'il donnait (console à +5 dB coupée : -4,92 dB sans, 0,00 dB avec). Ignoré à l'export hors temps réel.
+- Barre de l'assistant réorganisée pour loger Avant / Après et Livraison. Vérifications : argument pro de tools/render.
+
 ## 1.5.0 (18 déc. 2026)
 - Demande : « Analyse ce VST3, corrige les bugs, les codes ne servant à rien, optimise et améliore le concept assistant ainsi que le DSP et moteur audio, trouve ce qui pourrait le rendre incontournable dans le mastering audio professionnel. »
 
