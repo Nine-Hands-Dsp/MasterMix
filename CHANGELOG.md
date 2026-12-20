@@ -1,5 +1,8 @@
 # MasterMix - historique des modifications
 
+## 1.6.1 (20 déc. 2026)
+- Nom de fabricant « Nine Hands DSP » au lieu de « NINE HANDS | DSP » : REAPER range désormais le plugin dans le dossier « Nine Hands DSP » (il coupait l'ancien nom au « | » et affichait « NINE HANDS »). Les projets existants retrouvent le plugin normalement.
+
 ## 1.6.0 (18 déc. 2026)
 - Courbe de correspondance vers la référence (Référence > Rapprocher le master de la référence) : inclinaison de la tonalité + jusqu'à 5 cloches larges, 60 % du chemin, 3 dB par bande au plus ; remplace les retouches par zone. Écart mesuré sur le mix de test : 1,58 dB -> 0,96 -> 0,63 dB en deux passes.
 - Avant / Après : bouton de l'assistant qui fait entendre les réglages d'avant la dernière action mémorisée, puis revient aux réglages actuels. Un projet enregistré pendant l'écoute d'avant garde les réglages actuels.

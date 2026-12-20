@@ -6,7 +6,7 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(MasterMix VERSION 1.6.0)
+project(MasterMix VERSION 1.6.1)
 
 # JUCE 8.0.15, sans git : -DJUCE_DIR=<dossier>, ou un dossier JUCE/ à côté de ce fichier, sinon l'archive zip officielle
 if(JUCE_DIR AND EXISTS "${JUCE_DIR}/CMakeLists.txt")
@@ -26,7 +26,7 @@ juce_add_binary_data(MasterMixAssets SOURCES
   fonts/Poppins-Regular.ttf fonts/Poppins-Medium.ttf fonts/Poppins-Bold.ttf fonts/IBMPlexMono-SemiBold.ttf)
 
 juce_add_plugin(MasterMix
-  COMPANY_NAME "NINE HANDS | DSP"
+  COMPANY_NAME "Nine Hands DSP"
   PLUGIN_MANUFACTURER_CODE Wiga
   PLUGIN_CODE WgMm
   FORMATS VST3
