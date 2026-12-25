@@ -917,6 +917,36 @@ bool MasterMixProcessor::pollAnalysis()
     if (r.isOutput)
     {
         suggestions = mm::adviseMaster (r, [this] (const char* id) { return pv (id); }, targetLufs, &analyzer.inputReport, delivery());
+        // bilan : chaque correction du mix appliquée est remesurée sur le master
+        bilan.clear();
+        {
+            int held = 0, better = 0; StringArray notHeld;
+            for (auto& m : mixSuggestions)
+            {
+                if (! m.applied || m.metric < 0) continue;
+                const float after = mm::metricOf (r, m.metric);
+                BilanLine b; b.title = m.title; b.before = mm::metricText (m.metric, m.before); b.after = mm::metricText (m.metric, after); b.verdict = mm::verdictOf (m.metric, m.before, after);
+                bilan.push_back (b);
+                if (b.verdict == 0) ++held;
+                else if (b.verdict != 3 && m.metric < mm::MixReport::kZones)
+                {
+                    // boucle fermée : une correction qui n'a pas tenu reçoit sa retouche, sauf si le contrôle en propose déjà une pour cette zone
+                    bool has = false; for (auto& x : suggestions) if (x.metric == m.metric && ! x.changes.empty()) has = true;
+                    mm::Suggestion rt;
+                    if (! has && mm::retouchFor (r, m.metric, m.title, [this] (const char* id) { return pv (id); }, rt)) suggestions.insert (suggestions.begin(), rt);
+                }
+                if (b.verdict != 0) { if (b.verdict == 1) ++better; notHeld.add (m.title.toLowerCase() + " (" + b.before + String::fromUTF8 (" → ") + b.after + String::fromUTF8 (b.verdict == 1 ? ", améliorée" : b.verdict == 3 ? ", allée trop loin" : ", inchangée") + ")"); }
+            }
+            if (! bilan.empty())
+            {
+                mm::Suggestion x; x.area = mm::Suggestion::health; x.module = mm::kModEq; x.origin = 4;
+                x.severity = held == (int) bilan.size() ? 0 : (held + better == (int) bilan.size() ? 1 : 2);
+                x.title = String::fromUTF8 ("Bilan des corrections : ") + String (held) + String::fromUTF8 (held > 1 ? " tenues sur " : " tenue sur ") + String ((int) bilan.size());
+                x.detail = notHeld.isEmpty() ? String::fromUTF8 ("Chaque correction appliquée après l'analyse du mix a été remesurée sur le master : toutes tiennent. Double-clic sur la carte : le détail, mesure par mesure.")
+                                             : String::fromUTF8 ("Remesuré sur le master : ") + notHeld.joinIntoString (" ; ") + String::fromUTF8 (". Une retouche est proposée ci-dessous pour chaque zone du spectre qui n'a pas tenu.");
+                suggestions.insert (suggestions.begin(), x);
+            }
+        }
         // contrôle qualité avant livraison : un résumé en fin de liste, le détail dans Rapport > Contrôle qualité et dans la fiche PDF
         const auto qc = qualityCheck();
         int bad = 0, worst = 0; StringArray names;
@@ -938,12 +968,27 @@ void MasterMixProcessor::applySuggestion (int index, bool record)
     auto& sg = suggestions[(size_t) index];
     if (sg.applied) return;
     if (record) pushHistory (String::fromUTF8 ("Avant « ") + sg.title + String::fromUTF8 (" »"));
-    appliedLog.add (Time::getCurrentTime().toString (false, true, false, true) + "  " + sg.title);
+    // dosage : seulement pour les corrections de l'analyse du mix (pas les retouches du contrôle, ni le fichier, ni le volume)
+    const bool dosed = ! suggestionsAreMaster && sg.origin == 0 && sg.area != mm::Suggestion::health && ! std::isfinite (sg.planGain);
+    const float amt = dosed ? jlimit (0.25f, 1.5f, dosage.load() / 100.0f) : 1.0f;
+    appliedLog.add (Time::getCurrentTime().toString (false, true, false, true) + "  " + sg.title + (amt != 1.0f ? String::fromUTF8 ("  (dosage ") + String (dosage.load()) + " %)" : String()));
+    float glue = 0; for (auto& c : sg.changes) if (c.kind == mm::Change::master && c.id == "vmu_makeup") glue = c.value / 0.8f;
     for (auto& c : sg.changes)
     {
         switch (c.kind)
         {
-            case mm::Change::master: setParam (c.id, c.value); break;
+            case mm::Change::master:
+            {
+                float v = c.value;
+                if (amt != 1.0f)
+                {
+                    if (c.id == "tone_tilt" || c.id == "tone_air" || c.id == "vmu_makeup" || c.id == "con_drive" || c.id == "xfmr_drive" || c.id == "tape_drive" || c.id == "vca_makeup") v *= amt;
+                    else if (c.id == "st_width") v = 100.0f + (v - 100.0f) * amt;
+                    else if (c.id == "vmu_thresh") v += glue * (1.0f - amt);
+                }
+                setParam (c.id, v);
+                break;
+            }
             case mm::Change::sub:
             {
                 AudioProcessor* p = c.target == "comp" ? (AudioProcessor*) &comp : c.target == "multi" ? (AudioProcessor*) &multi
@@ -960,7 +1005,7 @@ void MasterMixProcessor::applySuggestion (int index, bool record)
                     const auto v = eq.bandValues (b);
                     if (v.used && v.type == c.type && std::abs (std::log2 (v.freq / c.freq)) < 0.35) { k = b; break; }
                 }
-                float gain = c.gain;
+                float gain = c.gain * amt;
                 if (k >= 0 && c.relative) gain = jlimit (-12.0f, 12.0f, (float) eq.bandValues (k).gain + c.gain);   // retouche
                 if (k >= 0 && c.relative)
                 {
@@ -976,7 +1021,7 @@ void MasterMixProcessor::applySuggestion (int index, bool record)
                 eq.setBandParam (k, "place", (float) c.place);
                 eq.setBandParam (k, "slope", (float) c.slope);
                 eq.setBandParam (k, "dyn", c.dyn ? 1.0f : 0.0f);
-                if (c.dyn) { eq.setBandParam (k, "thresh", c.thresh); eq.setBandParam (k, "range", c.range); }
+                if (c.dyn) { eq.setBandParam (k, "thresh", c.thresh); eq.setBandParam (k, "range", c.range * amt); }
                 setParam ("eq_on", 1.0f);
                 break;
             }
@@ -1245,6 +1290,7 @@ void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
     t.setProperty ("glow", glowIdx.load(), nullptr);
     t.setProperty ("target", targetIdx.load(), nullptr);
     t.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
+    t.setProperty ("dosage", dosage.load(), nullptr);
     t.setProperty ("selected", selectedModule.load(), nullptr);
     StringArray mm;
     auto& params = getParameters();
@@ -1283,6 +1329,7 @@ void MasterMixProcessor::setStateInformation (const void* data, int size)
     glowIdx = jlimit (0, 3, (int) t.getProperty ("glow", 2));
     targetIdx = (int) t.getProperty ("target", 0);
     resetOnPlay = (bool) t.getProperty ("resetOnPlay", true);
+    dosage = jlimit (50, 125, (int) t.getProperty ("dosage", 100));
     selectedModule = jlimit (0, (int) numModules - 1, (int) t.getProperty ("selected", (int) mEq));
     albumName = t.getProperty ("album", albumName).toString();
     if (t.getProperty ("trackId").toString().isNotEmpty()) trackId = t.getProperty ("trackId").toString();

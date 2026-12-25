@@ -1,5 +1,19 @@
 # MasterMix - historique des modifications
 
+## 1.8.0 (25 déc. 2026)
+
+### Assistant
+- Diagnostic en tête de l'analyse du mix : caractère du mix, nombre de corrections importantes et conseillées, instant du passage le plus fort de l'écoute, verdict « prêt pour le mastering » ou « à reprendre avant mastering ».
+- Carte « À reprendre au mixage » quand le mastering ne peut que compenser : écrêtages, mix déjà limité, grave très en retrait, problème de phase, sibilances très fortes.
+- Suggestions rangées dans l'ordre d'une séance, affiché sur chaque carte : fichier, équilibre, stéréo, dynamique, couleur, volume en dernier (elles étaient triées par gravité seule, le volume en tête).
+- Dosage des corrections : bouton 100 % (50, 75, 100 ou 125 %) pour la force des EQ, de la glue, de la couleur et de la largeur ; le fichier et le volume ne sont pas dosés. Enregistré avec le projet.
+- Bilan des corrections au contrôle du master : chaque correction appliquée est remesurée sur la sortie (tenue, améliorée, inchangée, allée trop loin) ; double-clic sur la carte pour le détail.
+- Retouche proposée pour chaque zone du spectre qui n'a pas tenu (1,5 dB au plus par passe).
+- Cartes dépliables : un clic affiche tout le texte d'une suggestion (les textes longs étaient coupés à trois lignes) ; double-clic pour ouvrir le module.
+- Volume final : indique l'instant du passage le plus fort, là où juger le limiteur.
+- Sibilances : la correction déclenchée par la zone 5 à 10 kHz est vérifiée sur cette zone.
+- Vérifications : argument assist de tools/render.
+
 ## 1.7.1 (25 déc. 2026)
 - Barre de presets : les flèches ◀ ▶ restent toujours affichées, même pendant un réglage, et un clic agit aussi à ce moment-là.
 - Le menu des presets s'ouvre centré sur la barre.

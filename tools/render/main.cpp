@@ -231,6 +231,66 @@ int main (int argc, char** argv)
         return 0;
     }
 
+    //------------------------------------------------------------------ argument « assist » : ce que dit l'assistant, dosage, bilan
+    if (argc > 2 && String (argv[2]) == "assist")
+    {
+        auto pump = [] (int ms) { MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+        auto analyse = [&] (MasterMixProcessor& q, TestMix& tm, bool out)
+        {
+            q.startAnalysis (out); run (q, tm, 50.0); q.finishAnalysis();
+            for (int i = 0; i < 400 && ! q.pollAnalysis(); ++i) pump (25);
+        };
+        auto list = [] (MasterMixProcessor& q)
+        {
+            for (auto& x : q.suggestions)
+                std::printf ("   [%d] %-9s %s%s%s  (%d car.)\n", x.severity, x.changes.empty() ? "-" : mm::areaName (x), x.title.toRawUTF8(), x.applied ? "  [appliquee]" : "", x.manual ? "  [oreille]" : "", x.detail.length());
+        };
+        for (int dose : { 100, 50 })
+        {
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (200);
+            TestMix tm (fs); run (q, tm, 2.0);
+            analyse (q, tm, false);
+            auto shot = [&] (const char* name, int clickCard)
+            {
+                std::unique_ptr<MasterMixEditor> ed (dynamic_cast<MasterMixEditor*> (q.createEditor()));
+                ed->setSize (1600, 900); ed->selectModule ((int) MasterMixEditor::kAnalysis);
+                for (int k = 0; k < 6; ++k) ed->timerCallback();
+                if (clickCard >= 0)
+                {
+                    // clic au milieu de la carte voulue : la page est le composant le plus profond sous ce point
+                    const juce::Point<int> at (1000, 250 + clickCard * 116);
+                    std::function<Component* (Component*, juce::Point<int>)> deep = [&] (Component* c, juce::Point<int> pt) -> Component*
+                    {
+                        for (int i = c->getNumChildComponents(); --i >= 0;)
+                        { auto* ch = c->getChildComponent (i); if (ch->isVisible() && ch->getBounds().contains (pt) && String (typeid (*ch).name()).contains ("Page")) return deep (ch, pt - ch->getPosition()); }
+                        return c;
+                    };
+                    if (auto* pg = deep (ed.get(), at))
+                    {
+                        const auto pos = pg->getLocalPoint (ed.get(), at.toFloat());
+                        std::printf ("   clic sur %s (%d x %d) en %.0f, %.0f\n", typeid (*pg).name(), pg->getWidth(), pg->getHeight(), pos.x, pos.y);
+                        pg->mouseDown (MouseEvent (Desktop::getInstance().getMainMouseSource(), pos, ModifierKeys(), 0, 0, 0, 0, 0, pg, pg, Time::getCurrentTime(), pos, Time::getCurrentTime(), 1, false));
+                    }
+                }
+                for (int k = 0; k < 4; ++k) ed->timerCallback();
+                auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                File f (outDir + "/" + name); f.deleteFile(); FileOutputStream os (f); PNGImageFormat().writeImageToStream (img, os);
+            };
+            if (dose == 100) { shot ("assist_mix.png", -1); shot ("assist_mix_open.png", 2); }
+            std::printf ("ANALYSE DU MIX (dosage %d %%)\n", dose); if (dose == 100) { list (q); for (auto& x : q.suggestions) if (x.origin == 5) std::printf ("   > %s\n", x.detail.toRawUTF8()); }
+            q.dosage = dose; q.applyAll(); pump (300);
+            for (int b = 0; b < qmix::kNumBands; ++b) { const auto v = q.eq.bandValues (b); if (v.used) std::printf ("   EQ %d : %.0f Hz %+.2f dB\n", b, v.freq, v.gain); }
+            std::printf ("   tilt %+.2f, air %+.2f, largeur %.0f, makeup Vari-Mu %.2f, seuil %.1f, gain limiteur %.2f\n", q.pv ("tone_tilt"), q.pv ("tone_air"), q.pv ("st_width"), q.pv ("vmu_makeup"), q.pv ("vmu_thresh"), q.pv ("lim_gain"));
+            TestMix tm2 (fs); run (q, tm2, 3.0);
+            analyse (q, tm2, true);
+            std::printf ("CONTROLE DU MASTER (dosage %d %%)\n", dose); list (q);
+            if (dose == 100) shot ("assist_master.png", -1);
+            for (auto& b : q.bilan) std::printf ("   bilan : %-28s %s -> %s  verdict %d\n", b.title.toRawUTF8(), b.before.toRawUTF8(), b.after.toRawUTF8(), b.verdict);
+            for (auto& x : q.suggestions) if (x.origin == 4) std::printf ("   > %s\n", x.detail.toRawUTF8());
+        }
+        return 0;
+    }
+
     if (argc > 2 && String (argv[2]) == "safe")
     {
         std::printf ("SÛRETÉ DU MOTEUR\n");

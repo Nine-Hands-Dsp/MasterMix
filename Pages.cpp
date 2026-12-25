@@ -449,12 +449,19 @@ public:
     {
         animated = true;
         label ("!ASSISTANT", { 12, 7, 76, 14 });
-        bAnalyse = chip ("Analyser le mix", { 458, 6, 88, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && ! a.outputMode.load(); },
+        bAnalyse = chip ("Analyser le mix", { 458, 6, 80, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && ! a.outputMode.load(); },
                          [this] { toggleCapture (false); });
-        bCheck = chip (String::fromUTF8 ("Contrôler le master"), { 549, 6, 100, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && a.outputMode.load(); },
+        bCheck = chip (String::fromUTF8 ("Contrôler le master"), { 541, 6, 94, 17 }, [this] { auto& a = ed.proc.analyzer; return a.state.load() == mm::MixAnalyzer::capturing && a.outputMode.load(); },
                        [this] { toggleCapture (true); });
-        bAll = chip ("Tout appliquer", { 652, 6, 90, 17 }, [] { return false; }, [this] { ed.proc.applyAll(); ed.showStatus (String::fromUTF8 ("SUGGESTIONS APPLIQUÉES")); repaint(); });
-        bAnalyse->fontSize = bCheck->fontSize = bAll->fontSize = 8.0f;
+        bAll = chip ("Tout appliquer", { 638, 6, 66, 17 }, [] { return false; }, [this]
+        {
+            ed.proc.applyAll();
+            ed.showStatus (String::fromUTF8 ("SUGGESTIONS APPLIQUÉES") + (ed.proc.dosage.load() != 100 && ! ed.proc.suggestionsAreMaster ? String::fromUTF8 (" À ") + String (ed.proc.dosage.load()) + " %" : String()));
+            repaint();
+        });
+        bDose = chip ("Dosage", { 707, 6, 37, 17 }, [this] { return ed.proc.dosage.load() != 100; }, [this] { dosageMenu(); });
+        bDose->textFn = [this] { return String (ed.proc.dosage.load()) + " %"; };
+        bAnalyse->fontSize = bCheck->fontSize = bAll->fontSize = bDose->fontSize = 8.0f;
         // outils de séance : annulation, avant / après, comparaison à la référence, album, livraison, rapport
         bUndo = chip ("Annuler", { 84, 6, 52, 17 }, [] { return false; }, [this] { doUndo(); });
         bCompare = chip (String::fromUTF8 ("Avant / Après"), { 139, 6, 68, 17 }, [this] { return ed.proc.comparing.load(); }, [this]
@@ -475,6 +482,36 @@ public:
         bReport->textFn = [] { return String::fromUTF8 ("Rapport ▾"); };
         bUndo->textFn = [this] { return ed.proc.history.empty() ? String ("Annuler") : String::fromUTF8 ("Annuler ↶"); };
         bCompare->textFn = [this] { return ed.proc.comparing.load() ? String::fromUTF8 ("Avant ◂") : String::fromUTF8 ("Avant / Après"); };
+    }
+
+    //---------------------------------------------------------------- dosage des corrections
+    void dosageMenu()
+    {
+        PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
+        MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Dosage des corrections"), String::fromUTF8 ("EQ, glue, couleur, largeur ; pas le volume"));
+        const int d = ed.proc.dosage.load();
+        static const int v[4] = { 50, 75, 100, 125 };
+        static const char* n[4] = { "50 % : Retouche Légère", "75 % : Prudent", "100 % : Ce Que Propose L'Analyse", "125 % : Appuyé" };
+        for (int i = 0; i < 4; ++i) m.addItem (i + 1, String::fromUTF8 (n[i]), true, d == v[i]);
+        m.showMenuAsync (ed.menuAt(), [this] (int r)
+        {
+            if (r < 1) return;
+            ed.proc.dosage = v[r - 1];
+            ed.showStatus (String::fromUTF8 ("DOSAGE DES CORRECTIONS : ") + String (v[r - 1]) + String::fromUTF8 (" % (PROCHAINES APPLICATIONS)"));
+            repaint();
+        });
+    }
+
+    //---------------------------------------------------------------- bilan du contrôle : mesure par mesure
+    void bilanMenu()
+    {
+        PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
+        MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Bilan des corrections"), String::fromUTF8 ("Mix → master"));
+        static const char* vd[4] = { "tenue", "améliorée", "inchangée", "allée trop loin" };
+        int id = 1;
+        for (auto& b : ed.proc.bilan)
+            m.addItem (id++, b.title + "   " + b.before + String::fromUTF8 (" → ") + b.after + "   " + String::fromUTF8 (vd[jlimit (0, 3, b.verdict)]), true, b.verdict == 0);
+        m.showMenuAsync (ed.menuAt(), [] (int) {});
     }
 
     //---------------------------------------------------------------- livraison
@@ -653,10 +690,35 @@ public:
     }
 
     Rectangle<float> listArea() const { const float k = s(); return { 446 * k, 28 * k, 296 * k, (float) getHeight() - 36 * k }; }
+    // une carte se déplie d'un clic pour montrer tout son texte
+    StringArray detailLines (int i) const
+    {
+        const float k = s();
+        const Font f = ed.font (0, 7.4f * k);
+        const float w = listArea().getWidth() - 16 * k;
+        StringArray words, lines; words.addTokens (ed.proc.suggestions[(size_t) i].detail, " ", "");
+        String cur;
+        for (auto& wd : words)
+        {
+            const String t = cur.isEmpty() ? wd : cur + " " + wd;
+            if (cur.isNotEmpty() && GlyphArrangement::getStringWidth (f, t) > w) { lines.add (cur); cur = wd; } else cur = t;
+        }
+        if (cur.isNotEmpty()) lines.add (cur);
+        return lines;
+    }
+    float cardH (int i) const
+    {
+        const float k = s();
+        if (i != open || ! isPositiveAndBelow (i, (int) ed.proc.suggestions.size())) return 54.0f * k;
+        return jmax (54.0f * k, (22.0f + 10.6f * (float) detailLines (i).size()) * k);
+    }
     Rectangle<float> card (int i) const
     {
         const auto l = listArea(); const float k = s();
-        return { l.getX(), l.getY() + (i - scroll) * 58.0f * k, l.getWidth(), 54.0f * k };
+        float y = l.getY();
+        for (int j = scroll; j < i; ++j) y += cardH (j) + 4.0f * k;
+        for (int j = i; j < scroll; ++j) y -= cardH (j) + 4.0f * k;
+        return { l.getX(), y, l.getWidth(), cardH (i) };
     }
     Rectangle<float> applyRect (int i) const { const auto c = card (i); const float k = s(); return { c.getRight() - 58 * k, c.getY() + 5 * k, 52 * k, 14 * k }; }
 
@@ -790,6 +852,7 @@ public:
             }
         }
         // suggestions
+        if (lastGen != ed.proc.analysisGeneration) { lastGen = ed.proc.analysisGeneration; open = -1; scroll = 0; }
         const auto la = listArea();
         g.saveState(); g.reduceClipRegion (la.toNearestInt());
         auto& sg = ed.proc.suggestions;
@@ -808,9 +871,32 @@ public:
             if (x.applied) { g.setColour (col::green.withAlpha (0.6f)); g.drawRoundedRectangle (c.reduced (0.5f), 6 * k, 1.0f); }
             g.setColour (ac); g.fillEllipse (Rectangle<float> (5 * k, 5 * k).withCentre ({ c.getX() + 9 * k, c.getY() + 12 * k }));
             g.setColour (col::text); g.setFont (ed.font (2, 9.0f * k));
-            g.drawText (x.title, Rectangle<float> (c.getX() + 16 * k, c.getY() + 5 * k, c.getWidth() - 80 * k, 13 * k), Justification::centredLeft, true);
+            const bool act = ! x.changes.empty();
+            g.drawText (x.title, Rectangle<float> (c.getX() + 16 * k, c.getY() + 5 * k, c.getWidth() - (act ? 124 : 24) * k, 13 * k), Justification::centredLeft, true);
+            if (act && x.origin != 3)
+            {
+                // étape de la séance, à gauche du bouton
+                g.setFont (ed.font (2, 5.6f * k).withExtraKerningFactor (0.15f)); g.setColour (col::label);
+                g.drawText (String::fromUTF8 (mm::areaName (x)) + (x.manual ? String::fromUTF8 ("  ·  À L'OREILLE") : String()), Rectangle<float> (c.getRight() - 168 * k, c.getY() + 6 * k, 104 * k, 12 * k), Justification::centredRight, false);
+            }
             g.setColour (col::dim.brighter (0.15f)); g.setFont (ed.font (0, 7.4f * k));
-            g.drawFittedText (x.detail, Rectangle<float> (c.getX() + 8 * k, c.getY() + 19 * k, c.getWidth() - 14 * k, 33 * k).toNearestInt(), Justification::topLeft, 3, 0.9f);
+            {
+                const auto lines = detailLines (i);
+                const int shown = i == open ? lines.size() : jmin (3, lines.size());
+                const bool cut = shown < lines.size();
+                for (int ln = 0; ln < shown; ++ln)
+                {
+                    auto lr = Rectangle<float> (c.getX() + 8 * k, c.getY() + (18.0f + 10.6f * ln) * k, c.getWidth() - 16 * k, 10.6f * k);
+                    if (cut && ln == shown - 1) lr.removeFromRight (40 * k);
+                    g.drawText (lines[ln], lr, Justification::centredLeft, true);
+                }
+                if (cut)
+                {
+                    // texte coupé : un clic sur la carte la déplie
+                    g.setColour (col::accent); g.setFont (ed.font (2, 7.0f * k));
+                    g.drawText (String::fromUTF8 ("suite ▾"), Rectangle<float> (c.getRight() - 46 * k, c.getY() + (18.0f + 10.6f * 2) * k, 38 * k, 10.6f * k), Justification::centredRight, false);
+                }
+            }
             if (! x.changes.empty())
                 paintChip (g, applyRect (i), x.applied ? String::fromUTF8 ("Appliqué ✓") : String ("Appliquer"), x.applied, k, ed.font (1, 7.4f * k), ed.glow(), x.applied ? col::green : col::accent);
         }
@@ -831,21 +917,31 @@ public:
                 ed.showStatus (sg[(size_t) i].title.toUpperCase() + String::fromUTF8 ("  APPLIQUÉ"));
                 repaint(); return;
             }
-            if (card (i).contains (e.position) && sg[(size_t) i].module >= 0) { ed.selectModule (sg[(size_t) i].module); return; }
+            if (card (i).contains (e.position))
+            {
+                // clic : déplier / replier ; double-clic : le module concerné (ou le détail du bilan)
+                if (e.getNumberOfClicks() >= 2)
+                {
+                    if (sg[(size_t) i].origin == 4) { bilanMenu(); return; }
+                    if (sg[(size_t) i].module >= 0) { ed.selectModule (sg[(size_t) i].module); return; }
+                }
+                open = open == i ? -1 : i;
+                repaint(); return;
+            }
         }
     }
 
     void mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w) override
     {
         if (! listArea().contains (e.position)) return;
-        const int maxScroll = jmax (0, (int) ed.proc.suggestions.size() - 3);
+        const int maxScroll = jmax (0, (int) ed.proc.suggestions.size() - 2);
         scroll = jlimit (0, maxScroll, scroll + (w.deltaY < 0 ? 1 : -1));
         repaint();
     }
 
 private:
-    Chip* bAnalyse = nullptr, *bCheck = nullptr, *bAll = nullptr, *bUndo = nullptr, *bRef = nullptr, *bAlbum = nullptr, *bReport = nullptr, *bCompare = nullptr, *bDest = nullptr;
-    int scroll = 0;
+    Chip* bAnalyse = nullptr, *bCheck = nullptr, *bAll = nullptr, *bDose = nullptr, *bUndo = nullptr, *bRef = nullptr, *bAlbum = nullptr, *bReport = nullptr, *bCompare = nullptr, *bDest = nullptr;
+    int scroll = 0, open = -1, lastGen = -1;
     StringArray albums;
     double lastAlbumRead = 0; std::vector<MasterMixProcessor::AlbumTrack> albumCache;
 

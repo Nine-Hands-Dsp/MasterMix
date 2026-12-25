@@ -43,7 +43,59 @@ namespace mm
         // plan de volume : gain total entrée -> sortie du limiteur trouvé par simulation. Le gain du limiteur
         // est calculé au moment d'appliquer, d'après la sonie que la chaîne réglée à cet instant ajoute ou retire.
         double planGain = std::numeric_limits<double>::quiet_NaN();
+        // ce que la correction vise, pour la vérifier au contrôle du master : 0..6 zone du spectre, 10 pente,
+        // 11 sibilances, 12 Side du grave, 13 perte en mono ; before = mesure sur le mix
+        int metric = -1; float before = 0;
     };
+
+    // ordre de travail d'une séance : état du fichier, équilibre, stéréo, dynamique, couleur, volume en dernier
+    inline int workOrder (const Suggestion& s)
+    {
+        if (std::isfinite (s.planGain)) return 6;
+        switch (s.area) { case Suggestion::health: return 0; case Suggestion::tone: return 1; case Suggestion::stereo: return 2;
+                          case Suggestion::dynamics: return 3; case Suggestion::colour: return 4; default: return 5; }
+    }
+    inline const char* areaName (const Suggestion& s)
+    {
+        static const char* n[7] = { "FICHIER", "\xc3\x89QUILIBRE", "ST\xc3\x89R\xc3\x89O", "DYNAMIQUE", "COULEUR", "VOLUME", "VOLUME" };
+        return n[workOrder (s)];
+    }
+    inline float metricOf (const MixReport& r, int m)
+    {
+        if (m >= 0 && m < MixReport::kZones) return r.zoneDev[(size_t) m];
+        switch (m) { case 10: return (float) r.slope; case 11: return r.sibilance; case 12: return r.lowSideDb; case 13: return r.monoLossDb; default: return 0; }
+    }
+    // verdict d'une correction appliquée : 0 tenue, 1 améliorée, 2 inchangée, 3 allée trop loin
+    inline int verdictOf (int m, float before, float after)
+    {
+        if (m >= 0 && m < MixReport::kZones)
+        {
+            if (before * after < 0 && std::abs (after) > 2.5f) return 3;
+            if (std::abs (after) <= 2.0f || std::abs (after) <= std::abs (before) * 0.5f) return 0;
+            return std::abs (after) <= std::abs (before) - 0.7f ? 1 : 2;
+        }
+        if (m == 10) { const float lo = -6.0f, hi = -2.5f; if (after >= lo && after <= hi) return 0; const bool dark = before < lo; if (dark ? after > hi : after < lo) return 3; return std::abs (after - before) > 0.4f ? 1 : 2; }
+        if (m == 11) return after <= 9.0f ? 0 : after <= before - 1.0f ? 1 : 2;
+        if (m == 12) return after <= -14.0f ? 0 : after <= before - 2.0f ? 1 : 2;
+        if (m == 13) return after <= 4.0f ? 0 : after <= before - 1.0f ? 1 : 2;
+        return 0;
+    }
+    inline juce::String metricText (int m, float v)
+    {
+        if (m == 10) return juce::String (v, 1) + " dB/oct";
+        if (m == 13) return juce::String (v, 1) + " dB";
+        return (v >= 0.05f ? "+" : "") + juce::String (v, 1) + " dB";
+    }
+    inline juce::String clock (double sec) { const int t = (int) std::round (sec); return juce::String (t / 60) + ":" + juce::String (t % 60).paddedLeft ('0', 2); }
+    // début (s) du passage de 4 s le plus fort de l'écoute, -1 si l'écoute est trop courte
+    inline double loudestAt (const MixReport& r)
+    {
+        const int W = (int) std::lround (4.0 / MixReport::kBlkSec), N = (int) r.blkMs.size();
+        if (N < W * 3) return -1.0;
+        double acc = 0, best = -1; int at = 0;
+        for (int i = 0; i < N; ++i) { acc += r.blkMs[(size_t) i]; if (i >= W) acc -= r.blkMs[(size_t) (i - W)]; if (i >= W - 1 && acc > best) { best = acc; at = i - W + 1; } }
+        return at * MixReport::kBlkSec;
+    }
 
     // modules (mêmes valeurs que MasterMixProcessor::Module)
     enum { kModIn = 0, kModConsole, kModEq, kModComp, kModMulti, kModStereo, kModSat, kModLimit, kModOut };
@@ -311,6 +363,7 @@ namespace mm
             add (Suggestion::loudness, 2, juce::String::fromUTF8 ("Volume final : ") + juce::String (targetI, 1) + " LUFS",
                  juce::String::fromUTF8 ("Le mix est à ") + juce::String (r.integrated, 1) + juce::String::fromUTF8 (" LUFS avec ") + juce::String (r.plr, 1)
                  + juce::String::fromUTF8 (" dB de dynamique crête / sonie. ") + why
+                  + (loudestAt (r) >= 0 ? juce::String::fromUTF8 (" Passage le plus fort à ") + clock (loudestAt (r)) + juce::String::fromUTF8 (" de l'écoute : c'est là qu'il faut juger le limiteur.") : juce::String())
                  + juce::String::fromUTF8 (" Livraison ") + Delivery::name (dv.id) + juce::String::fromUTF8 (" : plafond ") + juce::String (ceiling, 1) + juce::String::fromUTF8 (" dBTP, au moins ") + juce::String (dv.minPlr, 0) + juce::String::fromUTF8 (" dB de marge crête / sonie. Style ") + juce::String (lmix::styleName (style))
                  + juce::String::fromUTF8 (", écrêtage doux sur les premières crêtes. Au moment d'appliquer, le plan est recalculé avec la chaîne réglée (EQ, couleur, compresseurs) : appliquez-le en dernier."),
                  { Change::m ("lim_on", 1.0f), Change::m ("lim_gain", (float) juce::jlimit (-12.0, 30.0, gainNow - inAdj)), Change::m ("lim_ceiling", (float) ceiling),
@@ -342,7 +395,70 @@ namespace mm
                  juce::String::fromUTF8 ("Équilibre sain : une touche de bande (30 ips, mélange 40 %) arrondit les crêtes et colle le haut du spectre."),
                  { Change::m ("sat_on", 1.0f), Change::m ("tape_speed", 1.0f), Change::m ("tape_drive", 3.0f), Change::m ("tape_mix", 40.0f) }, kModSat);
 
-        std::stable_sort (out.begin(), out.end(), [] (const Suggestion& a, const Suggestion& b) { return a.severity > b.severity; });
+        // ce que chaque correction vise, pour le bilan au contrôle du master
+        {
+            struct T { const char* title; int metric; };
+            static const T tt[] = {
+            { "Infra-grave trop chargé", 0 },
+            { "Grave qui bourdonne", 1 },
+            { "Grave en retrait", 1 },
+            { "Bas médium boueux", 2 },
+            { "Mix un peu maigre", 2 },
+            { "Médium « carton »", 3 },
+            { "Présence agressive", 4 },
+            { "Manque de présence", 4 },
+            { "Pas assez d'air", 6 },
+            { "Aigus brillants", 6 },
+            { "Grave trop large", 12 },
+            { "Mix sombre", 10 }, { "Mix brillant", 10 }, { "Sibilances", 11 } };
+            for (auto& x : out)
+                for (auto& t : tt)
+                    if (x.title == juce::String::fromUTF8 (t.title))
+                    {
+                        x.metric = t.metric;
+                        if (t.metric == 11 && r.sibilance <= 9.0f) x.metric = 5;      // déclenchée par la zone 5 - 10 kHz, pas par les pointes
+                        x.before = metricOf (r, x.metric);
+                    }
+        }
+
+        //---------------------------------------------------------------- diagnostic d'ouverture : ce que dirait l'ingénieur avant de toucher à quoi que ce soit
+        {
+            int imp = 0, rec = 0; for (auto& x : out) { if (x.changes.empty() || x.manual) continue; if (x.severity == 2) ++imp; else if (x.severity == 1) ++rec; }
+            juce::StringArray back;      // ce que le mastering ne rattrape pas
+            if (r.clipped > 3) back.add (juce::String::fromUTF8 ("écrêtages dans le fichier (réexporter sans limiteur, 3 à 6 dB plus bas)"));
+            else if (r.plr < 8.5 && r.tp > -1.5) back.add (juce::String::fromUTF8 ("mix déjà limité, ") + juce::String (r.plr, 1) + juce::String::fromUTF8 (" dB de marge crête / sonie (réexporter sans limiteur de bus)"));
+            if (bass < -6.0f) back.add (juce::String::fromUTF8 ("grave très en retrait, ") + db1 (bass) + juce::String::fromUTF8 (" (niveau de la basse et du kick)"));
+            if (r.corr < 0.15f || r.monoLossDb > 6.0f) back.add (juce::String::fromUTF8 ("problème de phase : ") + juce::String (r.monoLossDb, 1) + juce::String::fromUTF8 (" dB perdus en mono (pistes doublées, élargisseurs)"));
+            if (r.sibilance > 13.0f) back.add (juce::String::fromUTF8 ("sibilances très fortes, ") + db1 (r.sibilance) + juce::String::fromUTF8 (" (dé-esseur sur la voix)"));
+            const juce::String tone = juce::String::fromUTF8 (r.slope < -6.0 ? "sombre" : r.slope > -2.5 ? "brillant" : "équilibré en tonalité");
+            const juce::String dyn = juce::String::fromUTF8 (r.transient > 7.0 ? "à transitoires marquées" : density > 0.6 ? "dense" : "de dynamique moyenne");
+            const juce::String img = juce::String::fromUTF8 (r.corr < 0.15f ? ", image instable" : (r.sideDb < -15.0f && r.corr > 0.85f) ? ", image étroite" : "");
+            const double at = loudestAt (r);
+            juce::String d = juce::String::fromUTF8 ("Mix ") + tone + ", " + dyn + img + " : " + juce::String (r.integrated, 1) + " LUFS, " + juce::String (r.plr, 1) + juce::String::fromUTF8 (" dB de marge crête / sonie. ")
+                           + juce::String (imp) + juce::String::fromUTF8 (imp > 1 ? " corrections importantes, " : " correction importante, ") + juce::String (rec) + juce::String::fromUTF8 (rec > 1 ? " conseillées" : " conseillée")
+                           + (at >= 0 ? juce::String::fromUTF8 (" ; passage le plus fort à ") + clock (at) + juce::String::fromUTF8 (" de l'écoute") : juce::String()) + ". "
+                           + juce::String::fromUTF8 (back.isEmpty() ? "Rien ne demande de revenir au mixage." : "Voir « À reprendre au mixage ».");
+            Suggestion s; s.area = Suggestion::health; s.severity = back.isEmpty() ? 0 : 2; s.module = kModIn; s.origin = 5;
+            s.title = juce::String::fromUTF8 (back.isEmpty() ? "Diagnostic : mix prêt pour le mastering" : "Diagnostic : mix à reprendre avant mastering");
+            s.detail = d;
+            out.push_back (s);
+            if (! back.isEmpty())
+            {
+                Suggestion m; m.area = Suggestion::health; m.severity = 2; m.module = kModIn; m.origin = 5;
+                m.title = juce::String::fromUTF8 ("À reprendre au mixage");
+                juce::String t = back.joinIntoString (" ; ");
+                if (t.length() > 170) { juce::StringArray sh; for (auto& x : back) sh.add (x.upToFirstOccurrenceOf (" (", false, false)); t = sh.joinIntoString (" ; "); }
+                m.detail = juce::String::fromUTF8 ("Le mastering compense mais ne répare pas : ") + t + ".";
+                out.push_back (m);
+            }
+        }
+
+        // ordre de la séance : diagnostic, fichier, équilibre, stéréo, dynamique, couleur, volume en dernier ; dans chaque étape, le plus important d'abord
+        std::stable_sort (out.begin(), out.end(), [] (const Suggestion& a, const Suggestion& b)
+        {
+            const int oa = a.origin == 5 ? -1 : workOrder (a), ob = b.origin == 5 ? -1 : workOrder (b);
+            return oa != ob ? oa < ob : (a.origin == 5 ? false : a.severity > b.severity);
+        });
         return out;
     }
 
@@ -469,7 +585,34 @@ namespace mm
                    + juce::String (-d16, 1) + " dB.";
             add (Suggestion::loudness, 0, juce::String::fromUTF8 ("Sur les plateformes"), t, {}, kModLimit);
         }
+        {
+            struct T { const char* title; int metric; };
+            static const T tt[] = { { "Le grave manque encore", 1 }, { "Grave trop présent en sortie", 1 }, { "Encore un peu de boue", 2 }, { "Présence durcie", 4 },
+                                    { "Haut du spectre trop vif", 6 }, { "Le haut s'est éteint", 6 }, { "Aigus durcis au limiteur", 11 } };
+            for (auto& x : out) for (auto& t : tt) if (x.title == juce::String::fromUTF8 (t.title)) x.metric = t.metric;
+        }
         std::stable_sort (out.begin(), out.end(), [] (const Suggestion& a, const Suggestion& b) { return a.severity > b.severity; });
         return out;
+    }
+
+    // Retouche d'une correction du mix qui n'a pas tenu au contrôle du master (zone du spectre z, écart mesuré en sortie).
+    // Dose volontairement faible (35 % de l'écart, 1,5 dB au plus) : on avance par petites touches, un contrôle après chaque.
+    inline bool retouchFor (const MixReport& r, int z, const juce::String& what, std::function<float (const char*)> get, Suggestion& s)
+    {
+        if (z < 0 || z >= MixReport::kZones) return false;
+        const float d = r.zoneDev[(size_t) z];
+        if (std::abs (d) < 1.2f) return false;
+        static const float fc[MixReport::kZones] = { 40.0f, 90.0f, 300.0f, 900.0f, 3000.0f, 7000.0f, 12000.0f };
+        static const float qq[MixReport::kZones] = { 0.7f, 0.8f, 1.2f, 1.4f, 1.4f, 2.0f, 0.7f };
+        const float g = juce::jlimit (-1.5f, 1.5f, -d * 0.35f);
+        const float f = (d > 0 && r.zonePeakHz[(size_t) z] > 0) ? r.zonePeakHz[(size_t) z] : fc[z];
+        s = Suggestion(); s.area = Suggestion::tone; s.severity = 1; s.module = kModEq; s.metric = z;
+        s.title = juce::String::fromUTF8 ("Retouche : ") + what.toLowerCase();
+        s.detail = juce::String::fromUTF8 ("Sur le master, cette zone est encore à ") + db1 (d) + juce::String::fromUTF8 (" de la tendance : la première correction n'a pas suffi (le limiteur, le mono du grave et la couleur déplacent l'équilibre). J'ajoute ")
+                 + db1 (g) + juce::String::fromUTF8 (" vers ") + hz (f) + juce::String::fromUTF8 (", puis relancez le contrôle.");
+        if (z == 6) s.changes = { Change::m ("tone_air", juce::jlimit (-4.0f, 4.0f, get ("tone_air") + g)) };
+        else if (z == 0) s.changes = { Change::more (qmix::lowShelf, 45.0f, g, 0.7f) };
+        else s.changes = { Change::more (qmix::bell, f, g, qq[z], z == 2 && d > 0 ? (int) qmix::mid : 0) };
+        return true;
     }
 }

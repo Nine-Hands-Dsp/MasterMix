@@ -189,6 +189,11 @@ public:
     juce::StringArray appliedLog;                            // suggestions appliquées pendant la séance (heure, titre)
     std::vector<mm::Suggestion> mixSuggestions;              // suggestions de l'analyse du mix, gardées après « Contrôler le master »
     bool suggestionsAreMaster = false;
+    // dosage des corrections de l'analyse du mix (50 à 125 %) : force des EQ, de la glue, de la couleur, de la largeur
+    std::atomic<int> dosage { 100 };
+    // bilan du contrôle du master : chaque correction appliquée, sa mesure avant et après
+    struct BilanLine { juce::String title, before, after; int verdict = 0; };
+    std::vector<BilanLine> bilan;
     std::atomic<float> codecTpLast { -200.0f };              // dernière mesure après codec (pour le rapport)
     std::atomic<int> codecLast { 0 };
     juce::String refPath;                                    // fichier de la référence chargée
