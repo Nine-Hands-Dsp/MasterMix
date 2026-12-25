@@ -403,13 +403,13 @@ public:
         for (int p = 0; p < qmix::numPlacements; ++p) place.addItem (200 + p, qmix::placementName (p), true, v.place == p);
         for (int sl = 0; sl < qmix::kNumSlopes; ++sl) slope.addItem (300 + sl, String (qmix::slopeDb (sl)) + " dB/oct", true, v.slope == sl);
         m.addSubMenu ("Shape", shape);
-        m.addSubMenu ("Stereo placement", place);
+        m.addSubMenu ("Stereo Placement", place);
         if (qmix::hasSlope (v.type)) m.addSubMenu ("Slope", slope);
-        if (qmix::canBeDynamic (v.type)) m.addItem (400, "Dynamic band", true, v.dyn);
-        m.addItem (401, "Enable band", true, v.on);
+        if (qmix::canBeDynamic (v.type)) m.addItem (400, "Dynamic Band", true, v.dyn);
+        m.addItem (401, "Enable Band", true, v.on);
         m.addItem (403, String::fromUTF8 ("Écouter cette bande seule (") + qmix::placementName (v.place) + ")", true, ed.proc.soloBand.load() == b);
         m.addSeparator();
-        m.addItem (402, "Delete band");
+        m.addItem (402, "Delete Band");
         m.showMenuAsync (ed.menuAt(), [this, b] (int r)
         {
             auto& q = ed.proc.eq;

@@ -1161,6 +1161,7 @@ void MasterMixProcessor::loadFactoryPreset (int)
     currentPreset = 0;
     presetName = "Neutre";
     presetDirty = false;
+    ++presetSerial;
     resetMeters = true;
 }
 
@@ -1216,6 +1217,7 @@ void MasterMixProcessor::loadFullTree (const ValueTree& t, bool keepListening)
     currentPreset = (int) t.getProperty ("preset", 0);
     presetName = t.getProperty ("presetName", "Neutre").toString();
     presetDirty = (bool) t.getProperty ("presetDirty", false);
+    ++presetSerial;
     forceMasterToSubs();
 }
 
@@ -1239,7 +1241,7 @@ void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
     const int other = 1 - abSlot.load();
     if (abState[other].isValid()) { ValueTree ab ("AB"); ab.appendChild (abState[other].createCopy(), nullptr); t.appendChild (ab, nullptr); }
     t.setProperty ("abSlot", abSlot.load(), nullptr);
-    t.setProperty ("uiSize", uiSizeIdx.load(), nullptr);
+    t.removeProperty ("uiSize", nullptr);
     t.setProperty ("glow", glowIdx.load(), nullptr);
     t.setProperty ("target", targetIdx.load(), nullptr);
     t.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
@@ -1276,7 +1278,6 @@ void MasterMixProcessor::setStateInformation (const void* data, int size)
         auto o = ab.getChildWithName ("MASTERMIXSTATE");
         if (o.isValid()) abState[1 - abSlot.load()] = o.createCopy();
     }
-    uiSizeIdx = -1;   // NINEHANDS_SIZE_SESSION : la fenetre rouvre a la taille par defaut du plugin (taille de l'instance gardee pendant la session seulement)
     comparing = false; compareState = {};
     destination = jlimit (0, mm::Delivery::kCount - 1, (int) t.getProperty ("destination", 0));
     glowIdx = jlimit (0, 3, (int) t.getProperty ("glow", 2));

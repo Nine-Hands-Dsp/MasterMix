@@ -1,5 +1,4 @@
 #include "PluginEditor.h"
-#include "NineHandsDefaultSize.h"
 #include "NineHandsStatusText.h"
 #include "UiCommon.h"
 #include "BinaryData.h"
@@ -101,13 +100,7 @@ void Knob::tick()
 {
     if (std::abs (norm - lastNorm) > 1.0e-6f) { if (lastNorm >= 0.0f) touchPill(); lastNorm = norm; }
     shownAngle = angleOf (norm);
-    const float step = MathConstants<float>::twoPi / 40.0f;
-    const float t = std::abs (shownAngle - prevAngle) / step;
-    if (std::abs (shownAngle - prevAngle) > 1.0e-5f) blurDir = shownAngle > prevAngle ? -1.0f : 1.0f;
-    prevAngle = shownAngle;
-    const float lvl = jlimit (0.0f, 1.6f, (t - 0.15f) / 0.6f);
-    const float nb = lvl > blur ? lvl : blur * 0.6f;
-    if (std::abs (nb - blur) > 0.002f) { blur = nb < 0.01f ? 0.0f : nb; repaint(); }
+    if (std::abs (shownAngle - prevAngle) > 1.0e-5f) { prevAngle = shownAngle; repaint(); }       // toujours net : aucun flou de mouvement
     // face précalculée à la résolution physique de l'écran (jamais dans paint)
     const int px = jmax (8, (int) std::ceil (2.0f * nhrack::faceRadius (ringRadius()) * Component::getApproximateScaleFactorForComponent (this)));
     if (px != facePx) { facePx = px; face = nhrack::makeAnodisedFace (px); repaint(); }
@@ -120,7 +113,7 @@ void Knob::paint (Graphics& g)
     nhrack::Look k;
     k.c = centre(); k.ring = ringRadius(); k.angle = shownAngle;
     k.a0 = angleOf (0.0f); k.a1 = angleOf (1.0f); k.from = bipolar ? 0.0f : k.a0;
-    k.s = s; k.glow = ed.glow(); k.alpha = en ? 1.0f : 0.35f; k.blur = blur; k.blurDir = blurDir;
+    k.s = s; k.glow = ed.glow(); k.alpha = en ? 1.0f : 0.35f;
     k.colour = colour; k.face = &face;
     nhrack::paintKnob (g, k);
     // nom sous le potard (la valeur est dans la pastille au bout de l'anneau)
@@ -584,14 +577,15 @@ void Meters::mouseDown (const MouseEvent& e)
     }
     {
         PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
-        MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, "Loudness target", String::fromUTF8 ("Repère d'affichage seulement"));
+        MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, "Loudness Target", String::fromUTF8 ("Repère d'affichage seulement"));
         const auto& t = LmixProcessor::targets();
         for (int i = 0; i < (int) t.size(); ++i) m.addItem (1 + i, t[(size_t) i].name, true, ed.proc.targetIdx.load() == i);
         m.addSeparator();
         m.addItem (100, "Reset Loudness Meters");
         m.addItem (101, "Reset On Play", true, ed.proc.resetOnPlay.load());
-        m.showMenuAsync (ed.menuAt(), [this] (int r)
+        m.showMenuAsync (ed.menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r)
         {
+            if (alive == nullptr) return;
             if (r >= 1 && r < 100) ed.proc.targetIdx = r - 1;
             else if (r == 100) ed.proc.resetMeters = true;
             else if (r == 101) ed.proc.resetOnPlay = ! ed.proc.resetOnPlay.load();
@@ -689,9 +683,9 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
         {
             PopupMenu m; m.setLookAndFeel (&menuLnf);
             MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Référence"), proc.hasReference() ? proc.referenceName() : String::fromUTF8 ("Aucune"));
-            m.addItem (1, "Load reference...");
-            m.addItem (2, "Clear reference", proc.hasReference());
-            m.showMenuAsync (menuAt(), [this] (int r) { if (r == 1) loadReference(); else if (r == 2) proc.clearReference(); });
+            m.addItem (1, "Load Reference...");
+            m.addItem (2, "Clear Reference", proc.hasReference());
+            m.showMenuAsync (menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r) { if (alive == nullptr) return; if (r == 1) loadReference(); else if (r == 2) proc.clearReference(); });
         };
     }
     // écoute d'un module seul (le module affiché) ou d'une bande d'EQ seule
@@ -718,13 +712,14 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
             const auto& tg = LmixProcessor::targets()[(size_t) jlimit (0, (int) LmixProcessor::targets().size() - 1, proc.targetIdx.load())];
             PopupMenu m; m.setLookAndFeel (&menuLnf);
             MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::amber, String::fromUTF8 ("Écoute plateforme"), String::fromUTF8 ("Simulation, ignorée à l'export"));
-            m.addItem (10, String::fromUTF8 ("Niveau De Lecture (cible ") + String (tg.lufs, 0) + " LUFS)", true, proc.normListen.load());
+            m.addItem (10, String::fromUTF8 ("Niveau De Lecture (Cible ") + String (tg.lufs, 0) + " LUFS)", true, proc.normListen.load());
             m.addSeparator();
             m.addItem (1, String::fromUTF8 ("Codec Coupé"), true, proc.codecMode.load() == 0);
             m.addItem (2, String::fromUTF8 ("MP3 128 kb/s (coupure 16 kHz)"), true, proc.codecMode.load() == 1);
             m.addItem (3, String::fromUTF8 ("AAC 256 kb/s (coupure 19,5 kHz)"), true, proc.codecMode.load() == 2);
-            m.showMenuAsync (menuAt(), [this] (int r)
+            m.showMenuAsync (menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r)
             {
+                if (alive == nullptr) return;
                 if (r < 1) return;
                 if (r == 10)
                 {
@@ -762,7 +757,7 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
     startTimerHz (30);
 }
 
-MasterMixEditor::~MasterMixEditor() { stopTimer(); hostLock.detach(); }
+MasterMixEditor::~MasterMixEditor() { PopupMenu::dismissAllActiveMenus(); stopTimer(); hostLock.detach(); }
 
 Font MasterMixEditor::font (int w, float h) const
 {
@@ -786,10 +781,16 @@ void MasterMixEditor::toggleParam (const char* id)
     if (auto* p = mp (id)) p->setValueNotifyingHost (p->getValue() > 0.5f ? 0.0f : 1.0f);
 }
 
-void MasterMixEditor::setScaleIndex (int idx)
+int MasterMixEditor::scaleWidth (int idx)
 {
     static const int ws[3] = { kW, 1200, 1600 };
-    setSize (ws[jlimit (0, 2, idx)], ws[jlimit (0, 2, idx)] * kH / kW);
+    return ws[jlimit (0, 2, idx)];
+}
+
+void MasterMixEditor::setScaleIndex (int idx)
+{
+    const int w = scaleWidth (idx);
+    setSize (w, w * kH / kW);
 }
 
 void MasterMixEditor::layoutChip (Chip* c, Rectangle<float> r)
@@ -844,22 +845,24 @@ void MasterMixEditor::paint (Graphics& g)
         const auto p = pill();
         g.setColour (Colour (0xff07090c)); g.fillRoundedRectangle (p, p.getHeight() * 0.5f);
         g.setColour (Colour (0xff252b34)); g.drawRoundedRectangle (p.reduced (0.5f), p.getHeight() * 0.5f, 1.0f);
-        const float a = 1.0f - statusAlpha;
         auto tri = [&] (Rectangle<float> r, bool left)
         {
             Path t; const auto c = r.getCentre(); const float h = 5.0f * s;
             if (left) t.addTriangle (c.x + h * 0.6f, c.y - h, c.x + h * 0.6f, c.y + h, c.x - h * 0.7f, c.y);
             else t.addTriangle (c.x - h * 0.6f, c.y - h, c.x - h * 0.6f, c.y + h, c.x + h * 0.7f, c.y);
-            g.setColour (col::text.withAlpha (0.8f * a)); g.fillPath (t);
+            g.setColour (col::text.withAlpha (0.8f)); g.fillPath (t);
         };
         tri (pillPrev(), true); tri (pillNext(), false);
         g.setFont (font (1, 10.0f * s));
-        g.setColour (col::text.withAlpha (a));
-        g.drawFittedText (proc.presetName + (proc.presetDirty.load() ? " *" : ""), p.reduced (p.getHeight(), 0).toNearestInt(), Justification::centred, 1, 0.7f);
-        if (statusAlpha > 0.01f)
+        if (statusAlpha > 0.0f)                                // la ligne d'état remplace le nom entre les flèches, toujours affichées
         {
-            g.setColour (col::accent.withAlpha (statusAlpha));
-            nhstatus::draw (g, status, p.reduced (p.getHeight() * 0.5f, 0), Justification::centred);   // chiffres à chasse fixe
+            g.setColour (col::accent);
+            nhstatus::draw (g, status, p.reduced (p.getHeight(), 0), Justification::centred);   // chiffres à chasse fixe
+        }
+        else
+        {
+            g.setColour (col::text);
+            g.drawFittedText (proc.presetName + (proc.presetDirty.load() ? " *" : ""), p.reduced (p.getHeight(), 0).toNearestInt(), Justification::centred, 1, 0.7f);
         }
     }
     // latence, A / B, interrupteur
@@ -914,17 +917,18 @@ void MasterMixEditor::mouseDown (const MouseEvent& e)
     if (powerRect().contains (p)) { if (e.mods.isPopupMenu()) showParamMidiMenu (mp ("power"), "Power"); else toggleParam ("power"); return; }
     if (pill().contains (p) && ! e.mods.isPopupMenu())
     {
-        if (statusAlpha > 0.05f) { statusTime = -10.0; return; }
+        statusTime = -10.0;                                    // la ligne d'état ne bloque pas les clics
         if (pillPrev().contains (p)) { prevNextPreset (-1); return; }
         if (pillNext().contains (p)) { prevNextPreset (1); return; }
         PopupMenu m; m.setLookAndFeel (&menuLnf);
         MmMenu::addHeader (m, fonts, MmMenu::icoPreset, col::accent, "Presets", proc.presetName);
         m.addItem (1, String::fromUTF8 ("Neutre (tout remettre à zéro)"));
         m.addSeparator();
-        m.addItem (900, "Save preset...");
-        m.addItem (901, "Load preset...");
-        m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (pill().toNearestInt())), [this] (int r)
+        m.addItem (900, "Save Preset...");
+        m.addItem (901, "Load Preset...");
+        m.showMenuAsync (NineHandsWindow::centredOn (m, menuLnf, localAreaToGlobal (pill().toNearestInt())), [this, alive = Component::SafePointer<Component> (this)] (int r)
         {
+            if (alive == nullptr) return;
             if (r == 1) { proc.pushHistory (String::fromUTF8 ("Avant « Neutre »")); proc.loadFactoryPreset (0); }
             else if (r == 900) savePreset();
             else if (r == 901) loadPreset();
@@ -944,14 +948,19 @@ void MasterMixEditor::prevNextPreset (int dir)
     files.sort();
     int cur = -1;
     for (int i = 0; i < files.size(); ++i) if (files[i].getFileNameWithoutExtension() == proc.presetName) cur = i;
-    const int n = (cur + dir + files.size()) % files.size();
-    if (auto xml = parseXML (files[n]))
+    const int n = files.size();
+    loadPresetFile (files[cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + dir + n) % n]);
+}
+
+void MasterMixEditor::loadPresetFile (const File& f)
+{
+    if (auto xml = parseXML (f))
     {
         proc.pushHistory (String::fromUTF8 ("Avant chargement d'un preset"));
         proc.loadFullTree (ValueTree::fromXml (*xml), true);
-        proc.presetName = files[n].getFileNameWithoutExtension(); proc.presetDirty = false;
-        repaint();
+        proc.presetName = f.getFileNameWithoutExtension(); proc.presetDirty = false;
     }
+    repaint();
 }
 
 void MasterMixEditor::savePreset()
@@ -963,7 +972,7 @@ void MasterMixEditor::savePreset()
     {
         auto f = fc.getResult();
         if (f == File()) return;
-        f = f.withFileExtension ("mmxpreset");
+        f = NineHandsSettings::withExtension (f, "mmxpreset");
         if (auto xml = proc.saveFullTree().createXml()) xml->writeTo (f);
         proc.presetName = f.getFileNameWithoutExtension(); proc.presetDirty = false;
         repaint();
@@ -977,14 +986,7 @@ void MasterMixEditor::loadPreset()
     chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& fc)
     {
         auto f = fc.getResult();
-        if (! f.existsAsFile()) return;
-        if (auto xml = parseXML (f))
-        {
-            proc.pushHistory (String::fromUTF8 ("Avant chargement d'un preset"));
-        proc.loadFullTree (ValueTree::fromXml (*xml), true);
-            proc.presetName = f.getFileNameWithoutExtension(); proc.presetDirty = false;
-        }
-        repaint();
+        if (f.existsAsFile()) loadPresetFile (f);
     });
 }
 
@@ -1024,8 +1026,9 @@ void MasterMixEditor::showParamMidiMenu (RangedAudioParameter* p, const String& 
         if (proc.learnParam.load() >= 0) m.addItem (3, "Cancel MIDI Learn");
     }
     Component::SafePointer<Component> sk (knob);
-    m.showMenuAsync (menuAt(), [this, pi, p, sk] (int r)
+    m.showMenuAsync (menuAt(), [this, pi, p, sk, alive = Component::SafePointer<Component> (this)] (int r)
     {
+        if (alive == nullptr) return;
         if (r == 1) { proc.learnParam = pi; }
         else if (r == 2) proc.clearMidiFor (pi);
         else if (r == 3) proc.learnParam = -1;
@@ -1087,35 +1090,35 @@ void MasterMixEditor::showChoiceMenu (RangedAudioParameter* p, const String& tit
 void MasterMixEditor::showMainMenu()
 {
     PopupMenu m; m.setLookAndFeel (&menuLnf);
-    MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::accent, "MasterMix", "Mastering suite");
+    MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::accent, "MasterMix", "Mastering Suite");
     PopupMenu pres, midi, size, gl, q, ref;
     pres.addItem (1, String::fromUTF8 ("Neutre (reset)"));
     pres.addSeparator();
-    pres.addItem (90, "Save preset...");
-    pres.addItem (91, "Load preset...");
+    pres.addItem (90, "Save Preset...");
+    pres.addItem (91, "Load Preset...");
     static const char* qn[3] = { "Low (latency 43 ms)", "Medium (latency 85 ms)", "High (latency 171 ms)" };
     for (int i = 0; i < 3; ++i) q.addItem (100 + i, qn[i], true, proc.eq.lpQuality.load() == i);
-    ref.addItem (110, "Load reference...");
-    ref.addItem (111, "Clear reference", proc.hasReference());
+    ref.addItem (110, "Load Reference...");
+    ref.addItem (111, "Clear Reference", proc.hasReference());
     midi.addItem (160, "Right-click a knob or button to learn", false, false);
     if (proc.learnParam.load() >= 0) midi.addItem (161, "Cancel MIDI Learn");
-    midi.addItem (162, "Clear all MIDI");
+    midi.addItem (162, "Clear All MIDI");
     static const char* sz[3] = { "60 %", "75 %", "100 %" };
     const int defSz = nhsize::defaultIndex ("MasterMix", 3);
     const int cur = nhsize::openIndex ("MasterMix", proc.uiSizeIdx.load(), 3);
     PopupMenu defSizes;
     for (int i = 0; i < 3; ++i)
     {
-        size.addItem (170 + i, String (sz[i]) + (i == defSz ? "  (default)" : ""), true, cur == i);
+        size.addItem (170 + i, String (sz[i]) + (i == defSz ? "  (Default)" : ""), true, cur == i);
         defSizes.addItem (nhsize::idDefault + i, sz[i], true, i == defSz);
     }
     size.addSeparator();
-    size.addSubMenu ("Default size", defSizes);     // taille des nouvelles fenêtres, commune à toutes les instances
+    size.addSubMenu ("Default Size", defSizes);     // taille des nouvelles fenêtres, commune à toutes les instances
     for (int i = 0; i < 4; ++i) gl.addItem (180 + i, String ((i + 1) * 25) + " %", true, proc.glowIdx.load() == i);
     m.addSubMenu ("Presets", pres);
-    m.addSubMenu ("Linear phase quality", q);
+    m.addSubMenu ("Linear Phase Quality", q);
     m.addSubMenu ("Reference", ref);
-    m.addItem (143, "Reset loudness meters");
+    m.addItem (143, "Reset Loudness Meters");
     {
         PopupMenu hist;
         hist.addItem (150, String::fromUTF8 ("Annuler : ") + (proc.history.empty() ? String::fromUTF8 ("rien") : proc.undoLabel()), ! proc.history.empty());
@@ -1129,10 +1132,11 @@ void MasterMixEditor::showMainMenu()
     }
     m.addSeparator();
     m.addSubMenu ("MIDI", midi);
-    m.addSubMenu ("Plugin size", size);
-    m.addSubMenu ("Glow intensity", gl);
-    m.showMenuAsync (menuAt(), [this] (int r)
+    m.addSubMenu ("Plugin Size", size);
+    m.addSubMenu ("Glow Intensity", gl);
+    m.showMenuAsync (menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r)
     {
+        if (alive == nullptr) return;
         if (r == 1) proc.loadFactoryPreset (0);
         else if (r == 90) savePreset();
         else if (r == 91) loadPreset();
@@ -1200,6 +1204,7 @@ void MasterMixEditor::timerCallback()
 {
     const double t = nowS();
     if ((void*) getPeer() != lastPeer || t - lastRendererCheck > 1.0) { useSoftwareRenderer(); trackHostWindow(); }
+    sizeKeeper.tick (*this, getWidth(), [this] { return scaleWidth (nhsize::openIndex ("MasterMix", proc.uiSizeIdx.load(), 3)); }, [this] (int) { setScaleIndex (nhsize::openIndex ("MasterMix", proc.uiSizeIdx.load(), 3)); });
     if (pendingSince > 0.0 && t - pendingSince > 1.5 && isShowing()) { lastPeer = nullptr; useSoftwareRenderer(); repaint(); pendingSince = 0.0; }
 
     // historique, goniomètre, niveaux
@@ -1222,6 +1227,7 @@ void MasterMixEditor::timerCallback()
     auto& params = proc.getParameters();
     bool facade = false;
     const String nhStatus0 = status; const double nhStatusT0 = statusTime; const bool nhDirty0 = proc.presetDirty.load(); int nhChanged = 0;
+    const int serial = proc.presetSerial.load(); const bool presetLoaded = serial != lastPresetSerial; lastPresetSerial = serial;
     for (int i = 0; i < params.size() && i < (int) lastVals.size(); ++i)
     {
         const float v = params[i]->getValue();
@@ -1239,7 +1245,7 @@ void MasterMixEditor::timerCallback()
             facade = true;
         }
     }
-    if (nhChanged > 2)   // changement de preset (flèches, menu, A / B, MIDI) : le nom du preset, pas un réglage, ni étoile « modifié »
+    if (nhChanged > 2 || presetLoaded)   // changement de preset (flèches, menu, A / B, MIDI) : le nom du preset, pas un réglage, ni étoile « modifié »
     {
         proc.presetDirty = nhDirty0;
         if (nowS () - nhStatusT0 < 0.15) { status = nhStatus0; statusTime = nhStatusT0; }   // message voulu juste avant (A / B…)
@@ -1255,8 +1261,7 @@ void MasterMixEditor::timerCallback()
     const int ll = proc.lastLearnedCc.exchange (-1);
     if (ll >= 0) { const int pi = proc.ccMap[ll].load(); if (pi >= 0) showStatus ("CC " + String (ll) + "  " + proc.getParameters()[pi]->getName (40)); }
 
-    const float target = (t - statusTime < 2.5) ? 1.0f : 0.0f;
-    const float na = target > statusAlpha ? jmin (target, statusAlpha + 0.28f) : jmax (target, statusAlpha - 0.11f);   // immobile une fois arrivé (sinon 100 / 89 % à chaque image = scintillement)
+    const float na = t - statusTime < 2.5 && status.isNotEmpty() ? 1.0f : 0.0f;       // ligne d'état sans fondu ; ensuite le nom revient, jamais d'écran vide
     if (std::abs (na - statusAlpha) > 0.001f || (na > 0.0f && status != lastStatusDrawn)) { statusAlpha = na; lastStatusDrawn = status; askRepaint (pill().expanded (4).toNearestInt()); }
     const bool pw = proc.pv ("power") > 0.5f;
     const float pg = pw ? jmin (1.0f, powerGlow + 0.45f) : jmax (0.0f, powerGlow - 0.28f);
@@ -1297,7 +1302,7 @@ void MasterMixEditor::saveReportPdf()
     {
         auto f = fc.getResult();
         if (f == File()) return;
-        f = f.withFileExtension ("pdf");
+        f = NineHandsSettings::withExtension (f, "pdf");
         const auto pdf = proc.buildReportPdf (title);
         if (f.replaceWithData (pdf.getData(), pdf.getSize())) showStatus (String::fromUTF8 ("RAPPORT ENREGISTRÉ : ") + f.getFileName().toUpperCase());
         else showStatus (String::fromUTF8 ("IMPOSSIBLE D'ÉCRIRE LE RAPPORT"));

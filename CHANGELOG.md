@@ -1,5 +1,14 @@
 # MasterMix - historique des modifications
 
+## 1.7.1 (25 déc. 2026)
+- Barre de presets : les flèches ◀ ▶ restent toujours affichées, même pendant un réglage, et un clic agit aussi à ce moment-là.
+- Le menu des presets s'ouvre centré sur la barre.
+- L'écran des presets n'est plus jamais vide.
+- Taille par défaut de la fenêtre : elle est gardée dans tous les cas (projet rouvert, chaîne ou preset rappelé), et les fenêtres déjà ouvertes la suivent.
+- Un preset chargé avec les flèches affiche tout de suite son nom.
+- Potards toujours nets en rotation (plus de flou).
+- Menus communs avec une majuscule à chaque mot.
+
 ## 1.7.0 (25 déc. 2026)
 
 ### Rendu

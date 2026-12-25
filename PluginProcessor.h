@@ -213,6 +213,7 @@ public:
     std::atomic<int> newBandPlace { 0 };     // placement des nouvelles bandes d'EQ (stéréo / mid / side)
     std::atomic<int> currentPreset { 0 };
     std::atomic<bool> presetDirty { false };
+    std::atomic<int> presetSerial { 0 };     // +1 à chaque preset chargé : son nom tout de suite, ni ligne d'état ni étoile
     juce::String presetName { "Neutre" };
 
     //------------------------------------------------------------------ presets
