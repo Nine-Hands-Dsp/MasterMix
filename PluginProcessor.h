@@ -211,7 +211,7 @@ public:
     void switchAB (int slot);                                // thread de messages
 
     //------------------------------------------------------------------ réglages de l'interface (enregistrés avec le projet)
-    NineHandsSize::OwnSize ownSize;          // taille choisie pour cette fenêtre, enregistrée avec le projet
+    NineHandsSize::OwnSize ownSize;          // taille choisie pour cette fenêtre, le temps de la session
     std::atomic<int> glowIdx { 2 };          // 25 / 50 / 75 / 100 %
     std::atomic<int> targetIdx { 0 };
     std::atomic<int> selectedModule { mEq };

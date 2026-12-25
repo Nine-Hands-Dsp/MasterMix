@@ -752,9 +752,9 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
     setResizable (true, true);
     setResizeLimits (kW, kH, kMaxW, kMaxH);
     getConstrainer()->setFixedAspectRatio ((double) kW / kH);
-    // taille de la fenêtre : celle choisie pour elle (enregistrée avec le projet), sinon la taille par défaut
+    // taille de la fenêtre : celle choisie pour elle (le temps de la session), sinon la taille par défaut
     sizeKeeper.open (*this, nhsize::file ("MasterMix"), proc.ownSize, { { 60, scaleWidth (0) }, { 75, scaleWidth (1) }, { 100, scaleWidth (2) } },
-                     kMaxW, [this] (int w) { setSize (w, w * kH / kW); }, NineHandsSize::SizeKeeper::byWidth);
+                     kMaxW, [this] (int w) { setSize (w, roundToInt ((double) w * kH / kW)); }, NineHandsSize::SizeKeeper::byWidth);
     for (auto* prm : proc.getParameters()) lastVals.push_back (prm->getValue());
     powerGlow = proc.pv ("power") > 0.5f ? 1.0f : 0.0f;
     selectModule (proc.selectedModule.load());

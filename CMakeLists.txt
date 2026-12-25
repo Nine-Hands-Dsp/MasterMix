@@ -6,7 +6,7 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(MasterMix VERSION 1.9.0)
+project(MasterMix VERSION 1.9.1)
 
 # JUCE 8.0.15, sans git : -DJUCE_DIR=<dossier>, ou un dossier JUCE/ à côté de ce fichier, sinon l'archive zip officielle
 if(JUCE_DIR AND EXISTS "${JUCE_DIR}/CMakeLists.txt")
