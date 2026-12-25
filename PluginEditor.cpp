@@ -245,8 +245,8 @@ String ChainStrip::subtitle (int m) const
         case MasterMixProcessor::mEq:
         {
             int n = 0; for (int b = 0; b < qmix::kNumBands; ++b) if (p.eq.bandValues (b).used) ++n;
-            static const char* md[3] = { "Minimum", "Analog.", "Phase lin." };
-            return String (n) + (n > 1 ? " bandes" : " bande") + String::fromUTF8 (" · ") + md[jlimit (0, 2, p.eq.phaseMode.load())];
+            static const char* md[4] = { "Minimum", "Analog.", "Phase lin.", "Phase nat." };
+            return String (n) + (n > 1 ? " bandes" : " bande") + String::fromUTF8 (" · ") + md[jlimit (0, 3, p.eq.phaseMode.load())];
         }
         case MasterMixProcessor::mComp:
         {
@@ -1177,8 +1177,13 @@ void MasterMixEditor::showMainMenu()
     pres.addSeparator();
     pres.addItem (90, "Save Preset...");
     pres.addItem (91, "Load Preset...");
-    static const char* qn[3] = { "Low (latency 43 ms)", "Medium (latency 85 ms)", "High (latency 171 ms)" };
-    for (int i = 0; i < 3; ++i) q.addItem (100 + i, qn[i], true, proc.eq.lpQuality.load() == i);
+    {
+        // qualité de la phase linéaire : la latence est celle du moteur, à la fréquence d'échantillonnage du projet
+        static const char* qn[qmix::numLinearQualities] = { "Low", "Medium", "High", "Very High", "Maximum" };
+        const double rate = jmax (1.0, proc.currentRate.load());
+        for (int i = 0; i < qmix::numLinearQualities; ++i)
+            q.addItem (100 + i, String (qn[i]) + " (latency " + String (roundToInt (500.0 * qmix::linearLength (i, rate) / rate)) + " ms)", true, proc.eq.lpQuality.load() == i);
+    }
     ref.addItem (110, "Load Reference...");
     ref.addItem (111, "Clear Reference", proc.hasReference());
     midi.addItem (160, "Right-click a knob or button to learn", false, false);
@@ -1211,7 +1216,7 @@ void MasterMixEditor::showMainMenu()
         if (r == 1) proc.loadFactoryPreset (0);
         else if (r == 90) savePreset();
         else if (r == 91) loadPreset();
-        else if (r >= 100 && r < 103) proc.eq.lpQuality = r - 100;
+        else if (r >= 100 && r < 100 + qmix::numLinearQualities) proc.eq.lpQuality = r - 100;
         else if (r == 110) loadReference();
         else if (r == 111) proc.clearReference();
         else if (r == 143) proc.resetMeters = true;

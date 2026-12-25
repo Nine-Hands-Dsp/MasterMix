@@ -393,7 +393,7 @@ MemoryBlock MasterMixProcessor::buildReportPdf (const String& title)
             w.text (M + 92 * MMt, y, qmix::hasGain (v.type) ? sg (v.gain) + " dB" : String::fromUTF8 ("—"), 8.5f, Writer::regular, 2);
             w.text (M + 106 * MMt, y, String (v.q, 2), 8.5f, Writer::regular, 2);
             w.text (M + 112 * MMt, y, String::fromUTF8 (pn[jlimit (0, 4, v.place)]), 8.5f, Writer::regular);
-            w.text (M + 134 * MMt, y, v.dyn ? "seuil " + String (v.thresh, 0) + " dB, " + sg (v.range) + " dB" : String::fromUTF8 ("—"), 8.5f, Writer::regular);
+            w.text (M + 134 * MMt, y, qmix::dynActive (v.dyn, v.type, v.range) ? (v.threshAuto ? String ("seuil auto, ") : "seuil " + String (v.thresh, 0) + " dB, ") + sg (v.range) + " dB" : String::fromUTF8 ("—"), 8.5f, Writer::regular);
             w.strokeColour (LINE); w.lineWidth (0.4f); w.line (M, y - 2 * MMt, Wp - M, y - 2 * MMt);
             y -= 6 * MMt;
         }

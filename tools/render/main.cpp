@@ -291,6 +291,43 @@ int main (int argc, char** argv)
         return 0;
     }
 
+    //------------------------------------------------------------------ argument « state » : un projet enregistré se rouvre avec le même son
+    if (argc > 3 && String (argv[2]) == "state")
+    {
+        auto pump = [] (int ms) { MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+        const String what (argv[3]);
+        const bool save = what != "load";
+        const File stFile (outDir + "/etat.bin"), audio (outDir + (what == "load" ? String ("/rendu_new.f32") : "/rendu_" + what + ".f32"));
+        MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (200);
+        if (save)
+        {
+            TestMix tm (fs); run (q, tm, 2.0);
+            q.startAnalysis (false); run (q, tm, 50.0); q.finishAnalysis();
+            for (int i = 0; i < 400 && ! q.pollAnalysis(); ++i) pump (25);
+            q.applyAll(); pump (300);
+            // variantes de la bande dynamique posée par l'assistant : seuil automatique (tel quel), seuil fixe à -32 dB, dynamique coupée
+            for (int k = 0; k < qmix::kNumBands; ++k)
+            {
+                const auto v = q.eq.bandValues (k);
+                if (! v.used || ! v.dyn || std::abs (v.range) < 0.01f) continue;
+                if (what == "fixe") { q.eq.setBandParam (k, "dynauto", 1.0f); q.eq.setBandParam (k, "thresh", (float) qmix::threshPosFromDb (-32.0)); }
+                if (what == "sans") q.eq.setBandParam (k, "dyn", 0.0f);
+            }
+            pump (300);
+            MemoryBlock mb; q.getStateInformation (mb); stFile.replaceWithData (mb.getData(), mb.getSize());
+        }
+        else
+        {
+            MemoryBlock mb; stFile.loadFileAsData (mb); q.setStateInformation (mb.getData(), (int) mb.getSize()); pump (500);
+        }
+        for (int k = 0; k < qmix::kNumBands; ++k) { const auto v = q.eq.bandValues (k); if (v.used) std::printf ("   EQ %d : forme %d  %.0f Hz  %+.2f dB  Q %.3f  pente %.2f  dyn %d  seuil %.2f  plage %.2f\n", k, v.type, v.freq, v.gain, v.q, (double) v.slope, (int) v.dyn, (double) v.thresh, (double) v.range); }
+        std::printf ("   console %d, eq %d, comp %d, limiteur %d, gain limiteur %.2f, latence %d\n", (int) q.pv ("con_on"), (int) q.pv ("eq_on"), (int) q.pv ("comp_on"), (int) q.pv ("lim_on"), q.pv ("lim_gain"), q.getLatencySamples());
+        TestMix tm2 (fs); std::vector<float> o; run (q, tm2, 4.0); run (q, tm2, 20.0, 512, &o);
+        audio.replaceWithData (o.data(), o.size() * sizeof (float));
+        std::printf ("   %d echantillons ecrits\n", (int) o.size());
+        return 0;
+    }
+
     if (argc > 2 && String (argv[2]) == "safe")
     {
         std::printf ("SÛRETÉ DU MOTEUR\n");
@@ -853,6 +890,18 @@ int main (int argc, char** argv)
         MessageManager::getInstance()->runDispatchLoopUntil (100);
         std::printf ("saisie au clavier « -0,3 » sur le plafond : %.2f dB (attendu -0.30), boite fermee %d\n", p.pv ("lim_ceiling"), ed->valueBox == nullptr ? 1 : 0);
         p.setParam ("lim_ceiling", -1.0f);
+    }
+    // page EQ avec une bande dynamique sélectionnée (seuil automatique, bouton Seuil Auto, mode Phase Naturelle)
+    {
+        int db = -1; for (int k = 0; k < qmix::kNumBands; ++k) { const auto v = p.eq.bandValues (k); if (v.used && qmix::dynActive (v.dyn, v.type, v.range)) db = k; }
+        if (db < 0) { db = p.eq.createBand (3000.0f, 0.0f, qmix::bell); p.eq.setBandParam (db, "dyn", 1.0f); p.eq.setBandParam (db, "range", -6.0f); }
+        MessageManager::getInstance()->runDispatchLoopUntil (200);
+        p.selectedBand = db;
+        std::unique_ptr<MasterMixEditor> ed (dynamic_cast<MasterMixEditor*> (p.createEditor()));
+        ed->setSize (1600, 900); ed->selectModule ((int) MasterMixProcessor::mEq + 1 > 0 ? p.selectedModule.load() : 0);
+        for (int m = 0; m < 12; ++m) { ed->selectModule (m); for (int k = 0; k < 3; ++k) ed->timerCallback(); if (auto img = ed->createComponentSnapshot ({ 0, 180, 1600, 450 }, true, 1.0f); true) { File fl (outDir + "/eq_page_" + String (m) + ".png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os); } }
+        const auto v = p.eq.bandValues (db);
+        std::printf ("bande dynamique %d : seuil auto %d, plage %.1f dB\n", db + 1, (int) v.threshAuto, (double) v.range);
     }
     // plein écran : l'interface au plus grand, centrée, sans toucher à la taille de la fenêtre du DAW
     {

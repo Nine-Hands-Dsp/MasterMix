@@ -21,6 +21,7 @@ namespace mm
         float value = 0;
         // bande d'EQ (QMix)
         int type = 0, place = 0, slope = 3; float freq = 1000, gain = 0, q = 1; bool dyn = false; float thresh = -24, range = -4;
+        bool threshAuto = true;      // bande dynamique : seuil automatique de l'EQ (il suit le niveau de crête de la bande, quel que soit le niveau du mix)
         bool relative = false;   // le gain s'ajoute à celui d'une bande déjà présente au même endroit (retouche après contrôle)
         static Change m (const char* id, float v) { Change c; c.id = id; c.value = v; return c; }
         static Change s (const char* tgt, const char* id, float v) { Change c; c.kind = sub; c.target = tgt; c.id = id; c.value = v; return c; }

@@ -78,8 +78,35 @@ bool PreMixProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 
 void PreMixProcessor::configureStrip (pm::Strip& s, int model, bool bus, bool xfmr, bool osOn)
 {
-    s.configure (model, bus, xfmr, sr * (osOn ? 4.0 : 1.0));
+    const bool useOs = osOn && osFactor > 1;
+    s.configure (model, bus, xfmr, sr * (useOs ? (double) osFactor : 1.0), ! useOs);   // sans suréchantillonnage : ADAA
     s.setControls (sHpf, sLow, sHigh);
+}
+
+// Filtres demi-bande RIF à phase linéaire, choisis pour que la latence totale tombe sur un nombre
+// ENTIER d'échantillons : le chemin sec (MIX, POWER) et la compensation du DAW restent exactement en
+// phase, sans passe-tout de retard fractionnaire. Bande passante plate jusqu'à ~20 kHz à 44,1 kHz,
+// réjection >= 75 dB au retour (le repliement mesuré reste sous -74 dB même à INPUT +24).
+std::unique_ptr<dsp::Oversampling<float>> PreMixProcessor::makeOversampler (int stages, int block)
+{
+    using O = dsp::Oversampling<float>;
+    if (stages <= 0) return nullptr;
+    const float firstUp[]   = { 0.05f, 0.045f, 0.055f, 0.04f };
+    const float firstDown[] = { 0.05f, 0.055f, 0.045f, 0.06f, 0.04f };
+    for (float tu : firstUp)
+        for (float td : firstDown)
+        {
+            auto o = std::make_unique<O> (2);
+            o->addOversamplingStage (O::filterHalfBandFIREquiripple, tu, -90.0f, td, -75.0f);
+            if (stages > 1) o->addOversamplingStage (O::filterHalfBandFIREquiripple, 0.10f, -100.0f, 0.12f, -85.0f);
+            o->initProcessing ((size_t) block);
+            const double L = o->getLatencyInSamples();
+            if (std::abs (L - std::round (L)) < 1.0e-6) return o;
+        }
+    auto o = std::make_unique<O> (2, stages, O::filterHalfBandFIREquiripple, true, true);
+    o->setUsingIntegerLatency (true);
+    o->initProcessing ((size_t) block);
+    return o;
 }
 
 void PreMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -88,9 +115,13 @@ void PreMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     currentRate = sampleRate;
     maxBlock = jmax (64, samplesPerBlock);
 
-    os = std::make_unique<dsp::Oversampling<float>> (2, 2, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
-    os->initProcessing ((size_t) maxBlock);
-    osLatency = (int) std::round (os->getLatencyInSamples());
+    // suréchantillonnage : la console tourne vers 176-192 kHz quelle que soit la fréquence du projet
+    // (4x à 44,1 / 48 kHz, 2x à 88,2 / 96 kHz, rien au-delà)
+    const int stages = sampleRate < 66000.0 ? 2 : (sampleRate < 132000.0 ? 1 : 0);
+    osFactor = 1 << stages;
+    osFactorShown = osFactor;
+    os = makeOversampler (stages, maxBlock);
+    osLatency = os != nullptr ? (int) std::lround (os->getLatencyInSamples()) : 0;
 
     dryDelay.setSize (2, osLatency + maxBlock + 16); dryDelay.clear(); dryPos = 0;
     dryBuf.setSize (2, maxBlock);
@@ -108,7 +139,7 @@ void PreMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     configureStrip (strip[1], cfgModel, cfgBus == 1, cfgXfmr == 1, cfgOs == 1);
     activeLatency = cfgOs == 1 ? osLatency : 0;
     setLatencySamples (activeLatency);
-    fadeIn = 0;
+    fadeIn = 0; fadeOut = 0; osSwitchArmed = false;
 }
 
 //==============================================================================
@@ -156,8 +187,21 @@ void PreMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi
     //-------------------------------------------------------------- configuration : suréchantillonnage, console, BUS, XFMR
     const int model = jlimit (0, pm::numModels - 1, (int) pModel->load());
     const int bus = pBus->load() > 0.5f ? 1 : 0, xf = pXfmr->load() > 0.5f ? 1 : 0, osOn = pOs->load() > 0.5f ? 1 : 0;
-    if (osOn != cfgOs)
+    // 1.1.3 : bascule du suréchantillonnage sans clic : fondu de sortie de 8 ms avec l'ancienne configuration,
+    // puis changement (latence, tranches remises à zéro) et fondu d'entrée de 30 ms
+    if (osSwitchArmed && osOn == cfgOs)                       // bouton rebasculé pendant le fondu : on remonte depuis le niveau atteint
     {
+        osSwitchArmed = false;
+        const float g = fadeOutLen > 0 ? (float) fadeOut / (float) fadeOutLen : 1.0f;
+        fadeIn = (int) (0.03 * sr * (1.0f - g)); fadeOut = 0;
+    }
+    else if (osOn != cfgOs && ! osSwitchArmed)
+    {
+        osSwitchArmed = true; fadeOutLen = jmax (1, (int) (0.008 * sr)); fadeOut = fadeOutLen;
+    }
+    if (osSwitchArmed && fadeOut == 0)
+    {
+        osSwitchArmed = false;
         // changement de latence : les deux tranches repartent à la nouvelle fréquence, court fondu d'entrée
         cfgOs = osOn; cfgModel = model; cfgBus = bus; cfgXfmr = xf;
         configureStrip (strip[0], model, bus == 1, xf == 1, osOn == 1);
@@ -168,13 +212,13 @@ void PreMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi
         if (os != nullptr) os->reset();
         fadeIn = (int) (0.03 * sr);
     }
-    else if (model != cfgModel || bus != cfgBus || xf != cfgXfmr)
+    else if (! osSwitchArmed && (model != cfgModel || bus != cfgBus || xf != cfgXfmr))
     {
         // nouvelle configuration dans l'autre tranche, fondu enchaîné de 25 ms (aucun clic)
         cfgModel = model; cfgBus = bus; cfgXfmr = xf;
         active ^= 1;
         configureStrip (strip[active], model, bus == 1, xf == 1, osOn == 1);
-        const double rate = sr * (osOn == 1 ? 4.0 : 1.0);
+        const double rate = sr * (osOn == 1 ? (double) osFactor : 1.0);
         xfadeLen = jmax (1, (int) (0.025 * rate));
         xfadeLeft = xfadeLen;
     }
@@ -198,7 +242,7 @@ void PreMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi
             peak = jmax (peak, std::abs (v));
         }
     }
-    inRms = (float) std::sqrt (inSum / n);
+    inTap.add (inSum, n);
     {
         const auto& S = pm::spec (model);
         const double hr = S.shaper == pm::Shaper::linear ? 1.0 : S.H;
@@ -239,7 +283,7 @@ void PreMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi
             d0[j] = (float) l; d1[j] = (float) r;
         }
     };
-    if (osOn == 1 && os != nullptr)
+    if (cfgOs == 1 && os != nullptr && osFactor > 1)
     {
         dsp::AudioBlock<float> blk (wetBuf.getArrayOfWritePointers(), 2, (size_t) n);
         auto up = os->processSamplesUp (blk);
@@ -260,6 +304,7 @@ void PreMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi
         sMix += (mixT - sMix) * aS; sOut += (outT - sOut) * aS; sPower += (powT - sPower) * aS;
         float fade = 1.0f;
         if (fadeIn > 0) { fade = 1.0f - (float) fadeIn / (float) (0.03 * sr); --fadeIn; }
+        if (osSwitchArmed) { fade *= (float) fadeOut / (float) fadeOutLen; if (fadeOut > 0) --fadeOut; }
         for (int ch = 0; ch < 2; ++ch)
         {
             dryDelay.setSample (ch, dryPos, dryBuf.getSample (ch, i));
@@ -273,7 +318,7 @@ void PreMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi
         }
         dryPos = (dryPos + 1) % D;
     }
-    outRms = (float) std::sqrt (outSum / n);
+    outTap.add (outSum, n);
 }
 
 //==============================================================================
@@ -354,17 +399,23 @@ void PreMixProcessor::setCurrentProgram (int i) { if (isPositiveAndBelow (i, get
 
 void PreMixProcessor::loadFactoryPreset (int index)
 {
+    // chaque réglage passe DIRECTEMENT à sa valeur finale (valeur du preset, sinon défaut) :
+    // jamais « tout au défaut puis valeurs du preset » (bloc intermédiaire, creux de niveau)
     const auto& fp = factoryPresets()[(size_t) jlimit (0, (int) factoryPresets().size() - 1, index)];
     for (auto* p : getParameters())
         if (auto* wp = dynamic_cast<AudioProcessorParameterWithID*> (p))
-            if (wp->paramID != "power" && wp->paramID != "os")
-            {
-                p->beginChangeGesture(); p->setValueNotifyingHost (p->getDefaultValue()); p->endChangeGesture();
-            }
-    for (const auto& v : fp.values) setParam (v.first, v.second);
+        {
+            if (wp->paramID == "power" || wp->paramID == "os") continue;
+            float v = p->getDefaultValue();
+            for (const auto& pv : fp.values)
+                if (wp->paramID == pv.first)
+                    if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) v = rp->convertTo0to1 (pv.second);
+            if (std::abs (p->getValue() - v) > 1.0e-7f) { p->beginChangeGesture(); p->setValueNotifyingHost (v); p->endChangeGesture(); }
+        }
     currentPreset = index;
     presetName = fp.name;
     presetDirty = false;
+    ++presetSerial;
 }
 
 ValueTree PreMixProcessor::savePresetTree() const
@@ -386,13 +437,14 @@ void PreMixProcessor::loadPresetTree (const ValueTree& t, const String& name)
     presetName = name;
     currentPreset = -1;
     presetDirty = false;
+    ++presetSerial;
 }
 
 //==============================================================================
 void PreMixProcessor::getStateInformation (MemoryBlock& dest)
 {
     auto state = apvts.copyState();
-    state.setProperty ("uiSize", uiSizeIdx.load(), nullptr);
+    state.removeProperty ("uiSize", nullptr);
     state.setProperty ("glow", glowIdx.load(), nullptr);
     state.setProperty ("meter", meterMode.load(), nullptr);
     state.setProperty ("preset", currentPreset.load(), nullptr);
@@ -414,13 +466,12 @@ void PreMixProcessor::setStateInformation (const void* data, int size)
         auto t = ValueTree::fromXml (*xml);
         if (! t.isValid()) return;
         apvts.replaceState (t);
-        uiSizeIdx     = (int) t.getProperty ("uiSize", -1);
-        uiSizeIdx = -1;   // NINEHANDS_SIZE_SESSION : la fenetre rouvre a la taille par defaut du plugin (taille de l'instance gardee pendant la session seulement)
         glowIdx       = jlimit (0, 3, (int) t.getProperty ("glow", 3));
         meterMode     = jlimit (0, 1, (int) t.getProperty ("meter", 1));
         currentPreset = (int) t.getProperty ("preset", 0);
         presetName    = t.getProperty ("presetName", "Default").toString();
         presetDirty   = (bool) t.getProperty ("presetDirty", false);
+        ++presetSerial;
         for (auto& x : ccMap) x = -1;
         for (auto& e : StringArray::fromTokens (t.getProperty ("midiMap").toString(), ";", ""))
         {

@@ -89,10 +89,10 @@ public:
         for (int i = 0; i < 3; ++i)
             chip (String::fromUTF8 (pl[i]), { 84.0f + 44.0f * i, 6, 41, 16 }, [this, i] { return ed.proc.newBandPlace.load() == pv[i]; },
                   [this, i] { ed.proc.newBandPlace = pv[i]; const int b = ed.proc.selectedBand.load(); if (b >= 0 && ed.proc.eq.bandValues (b).used) ed.proc.eq.setBandParam (b, "place", (float) pv[i]); });
-        static const char* md[3] = { "Minimum", "Phase Linéaire", "Analogique" };
-        static const int mv[3] = { qmix::zeroLatency, qmix::linearPhase, qmix::analog };
-        for (int i = 0; i < 3; ++i)
-            chip (String::fromUTF8 (md[i]), { 232.0f + 64.0f * i, 6, 61, 16 }, [this, i] { return ed.proc.eq.phaseMode.load() == mv[i]; },
+        static const char* md[4] = { "Minimum", "Phase Linéaire", "Analogique", "Phase Naturelle" };
+        static const int mv[4] = { qmix::zeroLatency, qmix::linearPhase, qmix::analog, qmix::naturalPhase };
+        for (int i = 0; i < 4; ++i)
+            chip (String::fromUTF8 (md[i]), { 232.0f + 64.0f * i, 6, i == 3 ? 66.0f : 61.0f, 16 }, [this, i] { return ed.proc.eq.phaseMode.load() == mv[i]; },
                   [this, i] { ed.proc.eq.phaseMode = mv[i]; ed.proc.presetDirty = true; ed.showStatus (String::fromUTF8 ("EQ  ") + String::fromUTF8 (md[i]).toUpperCase()); });
         static const char* fl[3] = { "Précision", "Crisp", "Vintage" };
         for (int i = 0; i < 3; ++i)
@@ -102,14 +102,30 @@ public:
                   [this, i] { ed.proc.eq.analogFlavour = i; if (i > 0) ed.proc.eq.phaseMode = qmix::analog; ed.proc.presetDirty = true; });
         // fenêtre de la bande sélectionnée
         typeChip = chip ("BELL", { 248, 196, 84, 16 }, [] { return true; }, [this] { showBandMenu (ed.proc.selectedBand.load()); });
-        dynChip  = chip ("Dynamique", { 248, 216, 84, 16 }, [this] { const int b = ed.proc.selectedBand.load(); return b >= 0 && ed.proc.eq.bandValues (b).dyn; },
-                         [this] { const int b = ed.proc.selectedBand.load(); if (b >= 0) ed.proc.eq.setBandParam (b, "dyn", ed.proc.eq.bandValues (b).dyn ? 0.0f : 1.0f); });
+        dynChip  = chip ("Dynamique", { 248, 216, 84, 16 }, [this] { const int b = ed.proc.selectedBand.load(); if (b < 0) return false; const auto v = ed.proc.eq.bandValues (b); return qmix::dynActive (v.dyn, v.type, v.range); },
+                         [this] { toggleDynamic (ed.proc.selectedBand.load()); });
         delChip  = chip (String::fromUTF8 ("Supprimer"), { 248, 236, 84, 13 }, [] { return false; }, [this] { const int b = ed.proc.selectedBand.load(); if (b >= 0) { ed.proc.eq.deleteBand (b); ed.proc.selectedBand = -1; } });
         delChip->fontSize = 7.4f;
         kFreq = knob (nullptr, "Freq", { 344, 186, 50, 66 }, [] (float v) { return hzStr (v); });
         kGain = knob (nullptr, "Gain", { 398, 186, 50, 66 }, [] (float v) { return dbStr (v); }, {}, true);
         kQ    = knob (nullptr, "Q", { 452, 186, 50, 66 }, [] (float v) { return String (v, 2); });
-        kThr  = knob (nullptr, "Seuil", { 506, 186, 50, 66 }, [] (float v) { return String (v, 1) + " dB"; });
+        kThr  = knob (nullptr, "Seuil", { 506, 186, 50, 66 }, [this] (float v)
+        {
+            // le réglage de l'EQ est une position : on affiche le seuil en dB, ou Auto quand l'EQ le règle lui-même
+            const int b = ed.proc.selectedBand.load();
+            if (qmix::threshIsAuto (v) || (b >= 0 && ed.proc.eq.bandValues (b).threshAuto)) return String ("Auto");
+            return String (qmix::threshDbFromPos (v), 1) + " dB";
+        });
+        autoChip = chip ("Seuil Auto", { 616, 210, 62, 16 }, [this] { const int b = ed.proc.selectedBand.load(); return b >= 0 && ed.proc.eq.bandValues (b).threshAuto; },
+                         [this]
+                         {
+                             const int b = ed.proc.selectedBand.load(); if (b < 0) return;
+                             const auto v = ed.proc.eq.bandValues (b);
+                             ed.proc.eq.setBandParam (b, "dynauto", v.threshAuto ? 1.0f : 0.0f);
+                             if (v.threshAuto && qmix::threshIsAuto (v.threshPos)) ed.proc.eq.setBandParam (b, "thresh", (float) qmix::threshPosFromDb (-24.0));
+                             ed.showStatus (v.threshAuto ? String::fromUTF8 ("SEUIL MANUEL") : String::fromUTF8 ("SEUIL AUTOMATIQUE : SUIT LE NIVEAU DE LA BANDE"));
+                         });
+        autoChip->fontSize = 7.4f; autoChip->setVisible (false);
         kRng  = knob (nullptr, "Plage", { 560, 186, 50, 66 }, [] (float v) { return dbStr (v); }, {}, true);
         for (auto* k : { typeChip, dynChip, delChip }) k->setVisible (false);
         for (auto* k : { kFreq, kGain, kQ, kThr, kRng }) k->setVisible (false);
@@ -152,7 +168,8 @@ public:
         const auto v = show ? ed.proc.eq.bandValues (b) : QmixProcessor::BandValues();
         typeChip->setVisible (show); dynChip->setVisible (show && qmix::canBeDynamic (v.type)); delChip->setVisible (show);
         kFreq->setVisible (show); kGain->setVisible (show && qmix::hasGain (v.type)); kQ->setVisible (show);
-        kThr->setVisible (show && v.dyn); kRng->setVisible (show && v.dyn);
+        const bool dynOn = show && qmix::dynActive (v.dyn, v.type, v.range);
+        kThr->setVisible (dynOn); kRng->setVisible (dynOn); autoChip->setVisible (dynOn);
         if (show) typeChip->text = String (qmix::typeShort (v.type)) + String::fromUTF8 (" ▾");
         Page::tick();
     }
@@ -303,7 +320,7 @@ public:
         if (b >= 0 && ed.proc.eq.bandValues (b).used)
         {
             const auto v = ed.proc.eq.bandValues (b);
-            const float w = v.dyn ? 380.0f : 272.0f;
+            const float w = qmix::dynActive (v.dyn, v.type, v.range) ? 448.0f : 272.0f;
             auto pr = Rectangle<float> (240 * k, 180 * k, w * k, 74 * k);
             g.setColour (Colour (0xf0151a21)); g.fillRoundedRectangle (pr, 7 * k);
             g.setColour (col::segBorder); g.drawRoundedRectangle (pr.reduced (0.5f), 7 * k, 1.0f);
@@ -388,8 +405,26 @@ public:
         if (b < 0) b = ed.proc.selectedBand.load();
         if (b < 0 || ! ed.proc.eq.bandValues (b).used) return;
         const auto v = ed.proc.eq.bandValues (b);
-        if (qmix::hasSlope (v.type)) ed.proc.eq.setBandParam (b, "slope", (float) jlimit (0, qmix::kNumSlopes - 1, v.slope + (w.deltaY > 0 ? 1 : -1)));
+        if (qmix::hasSlope (v.type))
+        {
+            // molette : pente suivante / précédente parmi les valeurs du menu
+            int idx = 0; for (int sl = 0; sl < qmix::kNumSlopes; ++sl) if (std::abs (qmix::slopeMenuDb (sl) - v.slope) < std::abs (qmix::slopeMenuDb (idx) - v.slope)) idx = sl;
+            ed.proc.eq.setBandParam (b, "slope", (float) qmix::slopePosFromDb (qmix::slopeMenuDb (jlimit (0, qmix::kNumSlopes - 1, idx + (w.deltaY > 0 ? 1 : -1)))));
+        }
         else ed.proc.eq.setBandParam (b, "q", (float) jlimit (0.025, 40.0, v.q * std::pow (1.15, w.deltaY > 0 ? 1.0 : -1.0)));
+    }
+
+    // Bande dynamique : en service, elle a une plage non nulle. On l'allume avec -6 dB de plage et le seuil automatique
+    // (elle ne descend que sur les pointes) ; on l'éteint en gardant sa plage pour la prochaine fois.
+    void toggleDynamic (int b)
+    {
+        if (b < 0) return;
+        auto& q = ed.proc.eq;
+        const auto v = q.bandValues (b);
+        if (! qmix::canBeDynamic (v.type)) return;
+        if (qmix::dynActive (v.dyn, v.type, v.range)) { q.setBandParam (b, "dyn", 0.0f); return; }
+        q.setBandParam (b, "dyn", 1.0f);
+        if (std::abs (v.range) < 0.005f) { q.setBandParam (b, "range", -6.0f); q.setBandParam (b, "dynauto", 0.0f); }
     }
 
     void showBandMenu (int b)
@@ -401,11 +436,11 @@ public:
         PopupMenu shape, place, slope;
         for (int t = 0; t < qmix::numTypes; ++t) shape.addItem (100 + t, qmix::typeName (t), true, v.type == t);
         for (int p = 0; p < qmix::numPlacements; ++p) place.addItem (200 + p, qmix::placementName (p), true, v.place == p);
-        for (int sl = 0; sl < qmix::kNumSlopes; ++sl) slope.addItem (300 + sl, String (qmix::slopeDb (sl)) + " dB/oct", true, v.slope == sl);
+        for (int sl = 0; sl < qmix::kNumSlopes; ++sl) slope.addItem (300 + sl, qmix::isBrickwall (qmix::slopeMenuDb (sl)) ? String ("Brickwall") : String ((int) qmix::slopeMenuDb (sl)) + " dB/oct", true, std::abs (v.slope - qmix::slopeMenuDb (sl)) < 0.5);
         m.addSubMenu ("Shape", shape);
         m.addSubMenu ("Stereo Placement", place);
         if (qmix::hasSlope (v.type)) m.addSubMenu ("Slope", slope);
-        if (qmix::canBeDynamic (v.type)) m.addItem (400, "Dynamic Band", true, v.dyn);
+        if (qmix::canBeDynamic (v.type)) m.addItem (400, "Dynamic Band", true, qmix::dynActive (v.dyn, v.type, v.range));
         m.addItem (401, "Enable Band", true, v.on);
         m.addItem (403, String::fromUTF8 ("Écouter cette bande seule (") + qmix::placementName (v.place) + ")", true, ed.proc.soloBand.load() == b);
         m.addSeparator();
@@ -415,8 +450,8 @@ public:
             auto& q = ed.proc.eq;
             if (r >= 100 && r < 100 + qmix::numTypes) q.setBandParam (b, "type", (float) (r - 100));
             else if (r >= 200 && r < 200 + qmix::numPlacements) q.setBandParam (b, "place", (float) (r - 200));
-            else if (r >= 300 && r < 300 + qmix::kNumSlopes) q.setBandParam (b, "slope", (float) (r - 300));
-            else if (r == 400) q.setBandParam (b, "dyn", q.bandValues (b).dyn ? 0.0f : 1.0f);
+            else if (r >= 300 && r < 300 + qmix::kNumSlopes) q.setBandParam (b, "slope", (float) qmix::slopePosFromDb (qmix::slopeMenuDb (r - 300)));
+            else if (r == 400) toggleDynamic (b);
             else if (r == 401) q.setBandParam (b, "on", q.bandValues (b).on ? 0.0f : 1.0f);
             else if (r == 402) { q.deleteBand (b); ed.proc.selectedBand = -1; if (ed.proc.soloBand.load() == b) ed.proc.soloBand = -1; }
             else if (r == 403)
@@ -437,6 +472,7 @@ private:
     int drag = -1, attachedBand = -2;
     Chip* typeChip = nullptr, *dynChip = nullptr, *delChip = nullptr;
     Knob* kFreq = nullptr, *kGain = nullptr, *kQ = nullptr, *kThr = nullptr, *kRng = nullptr;
+    Chip* autoChip = nullptr;
 };
 
 //==============================================================================

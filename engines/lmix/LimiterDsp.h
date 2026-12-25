@@ -459,10 +459,21 @@ namespace lmix
             const int Lw = std::clamp ((int) std::lround (p.lookaheadMs * 0.001 * fsOs), 0, Dmax - 2 * W - 1);
             if (Lw != curL)
             {
+                const bool first = curL < 0;
                 curL = Lw;
-                const double fill = std::exp (-0.11512925 * std::max (lastGr[0], lastGr[1]));
+                const int newTap = Dmax - Lw - W;                         // voir LookaheadGain : T = Dmax - S + 1 - W
+                // l'avance change : les échantillons déjà passés devant le nouveau point de détection ne seront plus vus ;
+                // le gain de départ couvre leurs crêtes (sinon dépassement repris brutalement par la sécurité = clic)
+                double fill = std::exp (-0.11512925 * std::max (lastGr[0], lastGr[1]));
+                if (! first)
+                    for (int c = 0; c < 2; ++c)
+                        for (int k = std::max (0, newTap - 1); k <= Dmax; ++k)
+                        {
+                            const double a = std::abs ((double) dl[c].tap (k));
+                            if (a > p.ceilingLin) fill = std::min (fill, p.ceilingLin / a);
+                        }
                 for (auto& g : la) g.setup (Lw + 1, W, fill);
-                tap = Dmax - Lw - W;                                      // voir LookaheadGain : T = Dmax - S + 1 - W
+                tap = newTap;
             }
             linkTrans = p.linkTrans; linkRel = p.linkRel;
             if (p.attack != cAtk || p.releaseMs != cRel || p.style != cStyle || p.autoRelease != cAuto || p.transient != cTrans || p.ceilingLin != cCeil)
@@ -655,6 +666,67 @@ namespace lmix
         Delay dl[2];
         LookaheadGain la;
         TruePeak4x tp;
+    };
+
+    //==========================================================================
+    //  Égalisation de sonie (UNITY) : compare la sonie pondérée K de l'entrée et de la sortie
+    //  sur une fenêtre glissante d'environ 3 s, et donne le gain qui ramène la sortie au niveau de l'entrée
+    //==========================================================================
+    class LoudnessMatch
+    {
+    public:
+        void prepare (double fs_)
+        {
+            fs = fs_;
+            {
+                const double f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
+                const double K = std::tan (kPi * f0 / fs), Vh = std::pow (10.0, G / 20.0), Vb = std::pow (Vh, 0.4996667741545416);
+                const double a0 = 1.0 + K / Q + K * K;
+                b1[0] = (Vh + Vb * K / Q + K * K) / a0; b1[1] = 2.0 * (K * K - Vh) / a0; b1[2] = (Vh - Vb * K / Q + K * K) / a0;
+                a1[0] = 2.0 * (K * K - 1.0) / a0; a1[1] = (1.0 - K / Q + K * K) / a0;
+            }
+            {
+                const double f0 = 38.13547087602444, Q = 0.5003270373238773, K = std::tan (kPi * f0 / fs);
+                const double a0 = 1.0 + K / Q + K * K;
+                a2[0] = 2.0 * (K * K - 1.0) / a0; a2[1] = (1.0 - K / Q + K * K) / a0;
+            }
+            cE = 1.0 - std::exp (-1.0 / (3.0 * fs));
+            cG = 1.0 - std::exp (-1.0 / (0.4 * fs));
+            reset (0.0);
+        }
+        // startDb : écart de départ (le gain d'entrée), pour un résultat juste dès l'activation
+        void reset (double startDb)
+        {
+            for (auto& v : z) v = 0;
+            eIn = eOut = 1e-12; gDb = startDb; warm = 0;
+        }
+        // in : entrée du plugin (avant GAIN), out : sortie limitée ; renvoie le gain de compensation (dB)
+        double process (double inL, double inR, double outL, double outR)
+        {
+            eIn  += (sq (inL, 0) + sq (inR, 1) - eIn) * cE;
+            eOut += (sq (outL, 2) + sq (outR, 3) - eOut) * cE;
+            if (warm < (int) (0.4 * fs)) ++warm;                          // 0,4 s : on garde l'écart de départ
+            else if (eIn > 1e-9 && eOut > 1e-9)                           // jamais sur le silence (-90 LUFS environ)
+            {
+                const double t = std::clamp (10.0 * std::log10 (eIn / eOut), -36.0, 12.0);
+                gDb += (t - gDb) * cG;
+            }
+            return gDb;
+        }
+    private:
+        double sq (double x, int i)
+        {
+            double* s = z + 4 * i;
+            const double y1 = b1[0] * x + s[0];
+            s[0] = b1[1] * x - a1[0] * y1 + s[1];
+            s[1] = b1[2] * x - a1[1] * y1;
+            const double y2 = y1 + s[2];
+            s[2] = -2.0 * y1 - a2[0] * y2 + s[3];
+            s[3] = y1 - a2[1] * y2;
+            return y2 * y2;
+        }
+        double fs = 48000, b1[3] {}, a1[2] {}, a2[2] {}, z[16] {}, eIn = 1e-12, eOut = 1e-12, gDb = 0, cE = 1e-5, cG = 1e-4;
+        int warm = 0;
     };
 
     //==========================================================================

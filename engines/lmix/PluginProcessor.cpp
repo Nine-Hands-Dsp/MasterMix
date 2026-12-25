@@ -42,7 +42,7 @@ AudioProcessorValueTreeState::ParameterLayout LmixProcessor::createLayout()
     l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "enhance", 1 }, "Enhance", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, pc));
     l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "clip", 1 }, "Clip", NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, pc));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "truePeak", 1 }, "True Peak", true));
-    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "os", 1 }, "Oversampling", StringArray { "1x", "2x", "4x", "8x", "16x", "32x" }, 2));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "os", 1 }, "Oversampling", StringArray { "Off", "2x", "4x", "8x", "16x", "32x" }, 2));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "unity", 1 }, "Unity Gain", false));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "delta", 1 }, "Delta", false));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "dither", 1 }, "Dither", StringArray { "Off", "16 bit", "24 bit" }, 0));
@@ -73,6 +73,8 @@ LmixProcessor::LmixProcessor()
     {
         osObj[i]   = std::make_unique<dsp::Oversampling<float>> (2, (size_t) i, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
         clipOs[i]  = std::make_unique<dsp::Oversampling<float>> (2, (size_t) i, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
+        refOs[i]     = std::make_unique<dsp::Oversampling<float>> (2, (size_t) i, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
+        refClipOs[i] = std::make_unique<dsp::Oversampling<float>> (2, (size_t) i, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
     }
     for (auto& v : inPeak) v = 0.0f;
     for (auto& v : outPeak) v = 0.0f;
@@ -106,6 +108,8 @@ void LmixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     maxBlock = jmax (64, samplesPerBlock);
     for (auto& o : osObj) { o->initProcessing ((size_t) maxBlock); o->reset(); }
     for (auto& o : clipOs) { o->initProcessing ((size_t) maxBlock); o->reset(); }
+    for (auto& o : refOs) { o->initProcessing ((size_t) maxBlock); o->reset(); }
+    for (auto& o : refClipOs) { o->initProcessing ((size_t) maxBlock); o->reset(); }
     lastRaise = 0.0;
     Dbase = (int) std::lround (0.005 * sr);                                  // avance maximale : 5 ms
     mbStage.prepare (sr, (int) std::lround (0.002 * sr));
@@ -116,8 +120,15 @@ void LmixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     for (int i = 0; i < 6; ++i) maxLat = jmax (maxLat, latencyFor (i));
     for (auto& d : refDl) d.prepare (maxLat + 8);
     for (auto& d : dryDl) d.prepare (maxLat + 8);
+    for (auto& d : clipDl) d.prepare (maxLat + 8);
+    for (auto& d : refClipDl) d.prepare (maxLat + 8);
+    for (auto& d : refFDl) d.prepare (maxLat + 8);
     work.setSize (2, maxBlock);
     ref.setSize (2, maxBlock);
+    clipCopy.setSize (2, maxBlock);
+    refCopy.setSize (2, maxBlock);
+    clipMixBuf.assign ((size_t) maxBlock, 0.0f);
+    match.prepare (sr); matchRun = false; matchDb = 0.0;
     grBuf.assign ((size_t) maxBlock, 0.0f);
     loud.prepare (sr);
     dither.reset();
@@ -129,7 +140,7 @@ void LmixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     enhShort = enhLong = 1e-9; enhGainDb = 0;
     histCount = 0;
     activeOs = -1;
-    configure ((int) prm.os->load());
+    configure (effectiveOs ((int) prm.os->load()));
     setLatencySamples (latencyNow.load());
 }
 
@@ -146,6 +157,11 @@ void LmixProcessor::configure (int osIdx)
     const int osLat = (int) std::lround (osObj[activeOs]->getLatencyInSamples());
     const int lat = latencyFor (activeOs);
     for (auto& d : refDl) { d.clear(); d.setDelay (2 * osLat + Dbase + safety.delay()); }
+    for (auto& d : refFDl) { d.clear(); d.setDelay (Dbase + safety.delay()); }        // les filtres donnent déjà 2 x osLat
+    for (auto& d : clipDl) { d.clear(); d.setDelay (osLat); }
+    for (auto& d : refClipDl) { d.clear(); d.setDelay (osLat); }
+    refOs[activeOs]->reset(); refClipOs[activeOs]->reset();
+    clipRun = false; clipMix = 0.0; clipWarm = 0; refFilt = false;
     for (auto& d : dryDl) { d.clear(); d.setDelay (lat); }
     latencyNow = lat;
     jassert (lat == mbStage.latency() + 2 * osLat + Dbase + safety.delay());
@@ -206,7 +222,7 @@ void LmixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
     midi.clear();
 
     //-------------------------------------------------------------- réglages du bloc
-    const int osIdx = jlimit (0, 5, (int) prm.os->load());
+    const int osIdx = effectiveOs ((int) prm.os->load());
     if (osIdx != activeOs) { configure (osIdx); fadeIn = (int) (0.03 * sr); }
     if (resetMeters.exchange (false)) { loud.reset(); grMax = 0.0f; truePeakMax = 0.0f; }
     mbStage.setCrossovers (prm.xo1->load(), prm.xo2->load(), prm.xo3->load());
@@ -267,16 +283,73 @@ void LmixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
     const int f = osFactor (activeOs);
     main.setParams (mp);
     clipper.setParams (mp);
+    float* rcL = refCopy.getWritePointer (0);  float* rcR = refCopy.getWritePointer (1);   // référence non filtrée
     {
         float* chans[2] = { wL, wR };
         dsp::AudioBlock<float> blk (chans, 2, (size_t) n);
         // écrêteur : suréchantillonné puis redescendu, pour que le limiteur voie un signal à bande limitée
-        // (sinon les angles de l'écrêtage ressortent en dépassements après le filtre de sortie)
+        // (sinon les angles de l'écrêtage ressortent en dépassements après le filtre de sortie).
+        // Quand il n'agit pas (style sans écrêtage, CLIP à 0), l'étage est remplacé par un simple retard de même durée :
+        // moins de calcul, et une paire de filtres en moins sur le signal.
         const double raise = main.slowGrDb();
-        auto cu = clipOs[activeOs]->processSamplesUp (blk);
-        clipper.process (cu.getChannelPointer (0), cu.getChannelPointer (1), (int) cu.getNumSamples(), lastRaise, raise);
-        clipOs[activeOs]->processSamplesDown (blk);
+        const int osLat = (int) std::lround (osObj[activeOs]->getLatencyInSamples());
+        const bool clipWant = clipper.active();
+        const double aMixC = 1.0 - std::exp (-1.0 / (0.02 * sr));
+        const bool deltaWant = prm.delta->load() > 0.5f || deltaSm > 1.0e-4;
+        if (deltaWant && ! refFilt)
+        {
+            refFilt = true; refOs[activeOs]->reset(); refClipOs[activeOs]->reset();
+            for (auto& d : refFDl) d.clear();
+            for (auto& d : refClipDl) d.clear();
+        }
+        else if (! deltaWant) refFilt = false;
+        if (clipWant && ! clipRun) { clipRun = true; clipOs[activeOs]->reset(); refClipOs[activeOs]->reset(); clipWarm = osLat + 8; }
+        float* cpL = clipCopy.getWritePointer (0); float* cpR = clipCopy.getWritePointer (1);
+        float* mixv = clipMixBuf.data();
+        for (int i = 0; i < n; ++i) { rcL[i] = rL[i]; rcR[i] = rR[i]; }
+        const bool clipThisBlock = clipRun;
+        if (clipRun)
+        {
+            for (int i = 0; i < n; ++i) { cpL[i] = wL[i]; cpR[i] = wR[i]; }
+            auto cu = clipOs[activeOs]->processSamplesUp (blk);
+            clipper.process (cu.getChannelPointer (0), cu.getChannelPointer (1), (int) cu.getNumSamples(), lastRaise, raise);
+            clipOs[activeOs]->processSamplesDown (blk);
+            for (int i = 0; i < n; ++i)
+            {
+                const double dL = clipDl[0].push (cpL[i]), dR = clipDl[1].push (cpR[i]);
+                const double tgt = (clipWant && clipWarm <= 0) ? 1.0 : 0.0;
+                if (clipWarm > 0) --clipWarm;
+                clipMix += (tgt - clipMix) * aMixC;
+                mixv[i] = (float) clipMix;
+                wL[i] = (float) (dL + clipMix * (wL[i] - dL));
+                wR[i] = (float) (dR + clipMix * (wR[i] - dR));
+            }
+            if (! clipWant && clipMix < 1.0e-4) { clipRun = false; clipMix = 0.0; }
+        }
+        else
+            for (int i = 0; i < n; ++i) { wL[i] = clipDl[0].push (wL[i]); wR[i] = clipDl[1].push (wR[i]); mixv[i] = 0.0f; }
         lastRaise = raise;
+
+        // DELTA : la référence suit exactement le même chemin (mêmes filtres, même retard), sans aucune réduction
+        if (refFilt)
+        {
+            float* rch[2] = { rL, rR };
+            dsp::AudioBlock<float> rblk (rch, 2, (size_t) n);
+            if (clipThisBlock)
+            {
+                refClipOs[activeOs]->processSamplesUp (rblk);
+                refClipOs[activeOs]->processSamplesDown (rblk);
+                for (int i = 0; i < n; ++i)
+                {
+                    const double dL = refClipDl[0].push (rcL[i]), dR = refClipDl[1].push (rcR[i]);
+                    rL[i] = (float) (dL + mixv[i] * (rL[i] - dL)); rR[i] = (float) (dR + mixv[i] * (rR[i] - dR));
+                }
+            }
+            else
+                for (int i = 0; i < n; ++i) { rL[i] = refClipDl[0].push (rL[i]); rR[i] = refClipDl[1].push (rR[i]); }
+            refOs[activeOs]->processSamplesUp (rblk);
+            refOs[activeOs]->processSamplesDown (rblk);
+        }
 
         auto up = osObj[activeOs]->processSamplesUp (blk);
         float* uL = up.getChannelPointer (0); float* uR = up.getChannelPointer (1);
@@ -309,7 +382,8 @@ void LmixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
     {
         double y[2] = { wL[i], wR[i] };
         safety.process (y[0], y[1], ceilSafe, tp);
-        const double rf[2] = { refDl[0].push (rL[i]), refDl[1].push (rR[i]) };
+        const double rfU[2] = { refDl[0].push (rcL[i]), refDl[1].push (rcR[i]) };              // entrée alignée (vumètre)
+        const double rf[2] = { refFilt ? (double) refFDl[0].push (rL[i]) : rfU[0], refFilt ? (double) refFDl[1].push (rR[i]) : rfU[1] };
         // mesures (sortie limitée, avant écoute / dither)
         if (numCh > 1) loud.process (y[0], y[1]); else loud.process (y[0], 0.0);
         outPk[0] = jmax (outPk[0], (float) std::abs (y[0])); outPk[1] = jmax (outPk[1], (float) std::abs (y[1]));
@@ -317,7 +391,7 @@ void LmixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
         ++statSamples;
         const float gr = grBase[i] + (float) safety.grOut;
         grBlockMax = jmax (grBlockMax, gr);
-        histIn = jmax (histIn, (float) jmax (std::abs (rf[0]), std::abs (rf[1])));   // avant limitation, aligné sur la sortie
+        histIn = jmax (histIn, (float) jmax (std::abs (rfU[0]), std::abs (rfU[1])));   // avant limitation, aligné sur la sortie
         histOut = jmax (histOut, (float) jmax (std::abs (y[0]), std::abs (y[1])));
         histGr = jmax (histGr, gr);
         if (++histCount >= hop)
@@ -333,7 +407,14 @@ void LmixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
         unitySm += (unityT - unitySm) * aSm;
         deltaSm += (deltaT - deltaSm) * aSm;
         powerSm += (powerT - powerSm) * aSm;
-        const double comp = 1.0 + unitySm * (1.0 / jmax (1.0e-3, gainSm) - 1.0);
+        // UNITY : sonie de la sortie ramenée à celle de l'entrée (mesure pondérée K sur ~3 s)
+        if (unityT > 0.5 || unitySm > 1.0e-4)
+        {
+            if (! matchRun) { matchRun = true; match.reset (-lmix::gainToDb (jmax (1.0e-6, gainSm)) + 0.6 * grNow.load()); }
+            matchDb = match.process (inL[i], numCh > 1 ? inR[i] : inL[i], y[0], numCh > 1 ? y[1] : y[0]);
+        }
+        else matchRun = false;
+        const double comp = 1.0 + unitySm * (std::exp (0.11512925 * matchDb) - 1.0);
         double fade = 1.0;
         if (fadeIn > 0) { fade = 1.0 - (double) fadeIn / fadeLen; --fadeIn; }
         for (int c = 0; c < numCh; ++c)
@@ -376,6 +457,7 @@ void LmixProcessor::setParam (const char* id, float realValue)
 {
     if (auto* p = apvts.getParameter (id))
     {
+        pushUndo();
         p->beginChangeGesture();
         p->setValueNotifyingHost (p->convertTo0to1 (realValue));
         p->endChangeGesture();
@@ -451,6 +533,7 @@ static bool isPresetParam (const String& id) { return id != "power" && id != "un
 void LmixProcessor::loadFactoryPreset (int index)
 {
     const auto& fp = factoryPresets()[(size_t) jlimit (0, (int) factoryPresets().size() - 1, index)];
+    if (MessageManager::existsAndIsCurrentThread()) pushUndo (true);
     for (auto* p : getParameters())
         if (auto* wp = dynamic_cast<RangedAudioParameter*> (p))
             if (isPresetParam (wp->paramID))
@@ -461,6 +544,7 @@ void LmixProcessor::loadFactoryPreset (int index)
     currentPreset = index;
     presetName = fp.name;
     presetDirty = false;
+    ++presetSerial;
 }
 
 ValueTree LmixProcessor::savePresetTree() const
@@ -475,6 +559,7 @@ ValueTree LmixProcessor::savePresetTree() const
 
 void LmixProcessor::loadPresetTree (const ValueTree& t, const String& name)
 {
+    pushUndo (true);
     for (auto* p : getParameters())
         if (auto* wp = dynamic_cast<AudioProcessorParameterWithID*> (p))
             if (isPresetParam (wp->paramID) && t.hasProperty (wp->paramID))
@@ -482,13 +567,76 @@ void LmixProcessor::loadPresetTree (const ValueTree& t, const String& name)
     presetName = name;
     currentPreset = -1;
     presetDirty = false;
+    ++presetSerial;
+}
+
+//==============================================================================
+LmixProcessor::Snap LmixProcessor::snapNow() const
+{
+    return { savePresetTree(), presetName, currentPreset.load(), presetDirty.load() };
+}
+
+void LmixProcessor::applySnap (const Snap& sn)
+{
+    for (auto* p : getParameters())
+        if (auto* wp = dynamic_cast<AudioProcessorParameterWithID*> (p))
+            if (isPresetParam (wp->paramID) && sn.t.hasProperty (wp->paramID) && std::abs (p->getValue() - (float) sn.t[wp->paramID]) > 1.0e-7f)
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost ((float) sn.t[wp->paramID]);
+                p->endChangeGesture();
+            }
+    presetName = sn.name; currentPreset = sn.preset; presetDirty = sn.dirty;
+}
+
+void LmixProcessor::pushUndo (bool force)
+{
+    const double now = Time::getMillisecondCounterHiRes() * 0.001;
+    if (! force && now - lastUndoPush < 0.6) { lastUndoPush = now; return; }      // molette, gestes rapprochés : un seul pas
+    lastUndoPush = now;
+    auto sn = snapNow();
+    if (! undoStack.empty() && undoStack.back().t.isEquivalentTo (sn.t)) return;
+    undoStack.push_back (sn);
+    if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
+bool LmixProcessor::undoStep()
+{
+    if (undoStack.empty()) return false;
+    redoStack.push_back (snapNow());
+    applySnap (undoStack.back()); undoStack.pop_back();
+    lastUndoPush = -10.0;
+    return true;
+}
+
+bool LmixProcessor::redoStep()
+{
+    if (redoStack.empty()) return false;
+    undoStack.push_back (snapNow());
+    applySnap (redoStack.back()); redoStack.pop_back();
+    lastUndoPush = -10.0;
+    return true;
+}
+
+void LmixProcessor::switchAB()
+{
+    pushUndo (true);
+    ab[abIdx] = snapNow(); abValid[abIdx] = true;
+    abIdx = 1 - abIdx;
+    if (abValid[abIdx]) applySnap (ab[abIdx]);                // première fois : B part des réglages de A
+}
+
+void LmixProcessor::copyToOtherAB()
+{
+    ab[1 - abIdx] = snapNow(); abValid[1 - abIdx] = true;
 }
 
 //==============================================================================
 void LmixProcessor::getStateInformation (MemoryBlock& dest)
 {
     auto state = apvts.copyState();
-    state.setProperty ("uiSize", uiSizeIdx.load(), nullptr);
+    state.removeProperty ("uiSize", nullptr);
     state.setProperty ("glow", glowIdx.load(), nullptr);
     state.setProperty ("history", historyIdx.load(), nullptr);
     state.setProperty ("target", targetIdx.load(), nullptr);
@@ -511,14 +659,13 @@ void LmixProcessor::setStateInformation (const void* data, int size)
         auto t = ValueTree::fromXml (*xml);
         if (! t.isValid()) return;
         apvts.replaceState (t);
-        uiSizeIdx    = (int) t.getProperty ("uiSize", -1);
-        uiSizeIdx = -1;   // NINEHANDS_SIZE_SESSION : la fenetre rouvre a la taille par defaut du plugin (taille de l'instance gardee pendant la session seulement)
         glowIdx      = (int) t.getProperty ("glow", 2);
         historyIdx   = jlimit (0, 2, (int) t.getProperty ("history", 1));
         targetIdx    = jlimit (0, (int) targets().size() - 1, (int) t.getProperty ("target", 0));
         currentPreset = (int) t.getProperty ("preset", 0);
         presetName   = t.getProperty ("presetName", "Default").toString();
         presetDirty  = (bool) t.getProperty ("presetDirty", false);
+        ++presetSerial;
         for (auto& x : ccMap) x = -1;
         for (auto& e : StringArray::fromTokens (t.getProperty ("midiMap").toString(), ";", ""))
         {

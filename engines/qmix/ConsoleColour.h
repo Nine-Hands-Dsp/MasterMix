@@ -64,8 +64,7 @@ namespace qmix
         }
         void reset()
         {
-            for (int c = 0; c < 2; ++c) { main[c].reset(); low[c].reset(); lp[c] = 0.0; dc[c] = 0.0; }
-            mixC[0] = mixC[1] = 0.0;
+            for (int c = 0; c < kCh; ++c) { main[c].reset(); low[c].reset(); lp[c] = 0.0; dc[c] = 0.0; mixC[c] = 0.0; }
         }
 
         // kind : caractère ; amount : 0..1 (COLOR) ; ch : 0 / 1
@@ -108,13 +107,14 @@ namespace qmix
             return x + mix * (y - x);
         }
 
-        double fs = 48000.0, lpA = 0.02, dcA = 0.0005, mixA = 0.001, mixC[2] { 0.0, 0.0 };
-        double mixLevel() const { return std::max (mixC[0], mixC[1]); }
+        static constexpr int kCh = 16;
+        double fs = 48000.0, lpA = 0.02, dcA = 0.0005, mixA = 0.001, mixC[kCh] {};
+        double mixLevel() const { double m = 0.0; for (double v : mixC) m = std::max (m, v); return m; }
         int kind = none;
         double amt = 0.5, k = 1.0, kLow = 0.0;
         BiasedTanh shaper, lowShaper;
-        Adaa main[2], low[2];
-        double lp[2] {}, dc[2] {};
+        Adaa main[kCh], low[kCh];
+        double lp[kCh] {}, dc[kCh] {};
         void setMixTime (double seconds) { mixA = 1.0 - std::exp (-1.0 / (seconds * fs)); }
     };
 }

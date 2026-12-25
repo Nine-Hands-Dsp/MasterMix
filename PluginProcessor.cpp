@@ -1015,13 +1015,32 @@ void MasterMixProcessor::applySuggestion (int index, bool record)
                 }
                 if (k < 0) k = eq.createBand (c.freq, gain, c.type);
                 if (k < 0) break;
-                eq.setBandParam (k, "freq", c.freq);
-                eq.setBandParam (k, "gain", gain);
-                eq.setBandParam (k, "q", c.q);
-                eq.setBandParam (k, "place", (float) c.place);
-                eq.setBandParam (k, "slope", (float) c.slope);
-                eq.setBandParam (k, "dyn", c.dyn ? 1.0f : 0.0f);
-                if (c.dyn) { eq.setBandParam (k, "thresh", c.thresh); eq.setBandParam (k, "range", c.range * amt); }
+                // L'assistant décrit ses bandes avec un Q classique, une pente en crans (6, 12, 18, 24... dB/oct) et un seuil en dB :
+                // conversion vers les réglages de l'EQ actuel, par les mêmes règles que celles qui rouvrent les anciens projets.
+                {
+                    static const double oldSlopes[9] = { 6, 12, 18, 24, 30, 36, 48, 72, 96 };
+                    const bool shelf = c.type == qmix::lowShelf || c.type == qmix::highShelf || c.type == qmix::tiltShelf;
+                    const bool cut = c.type == qmix::lowCut || c.type == qmix::highCut;
+                    float q = jlimit (0.025f, 40.0f, c.q * 1.41421356f);
+                    if (shelf) q = jlimit (0.025f, 40.0f, (float) std::pow ((double) q, 1.0 / qmix::kShelfQExp));
+                    float pos = (float) qmix::slopePosFromDb (c.type == qmix::bell ? 12.0 : oldSlopes[jlimit (0, 8, c.slope)]);
+                    if (shelf || c.type == qmix::bandPass) pos = 0.2f;
+                    if (cut) pos = jmax (0.1f, pos);
+                    eq.setBandParam (k, "freq", c.freq);
+                    eq.setBandParam (k, "gain", c.type == qmix::tiltShelf ? gain * 0.5f : gain);
+                    eq.setBandParam (k, "q", q);
+                    eq.setBandParam (k, "place", (float) c.place);
+                    eq.setBandParam (k, "slope", pos);
+                    eq.setBandParam (k, "dyn", c.dyn ? 1.0f : 0.0f);
+                    if (c.dyn)
+                    {
+                        // seuil automatique : la bande ne descend que sur les pointes, que le mix arrive fort ou faible
+                        eq.setBandParam (k, "dynauto", c.threshAuto ? 0.0f : 1.0f);
+                        eq.setBandParam (k, "thresh", c.threshAuto ? 0.6666667f : (float) qmix::threshPosFromDb (c.thresh));
+                        eq.setBandParam (k, "range", c.range * amt);
+                    }
+                    else eq.setBandParam (k, "range", 0.0f);
+                }
                 setParam ("eq_on", 1.0f);
                 break;
             }
@@ -1221,6 +1240,7 @@ ValueTree MasterMixProcessor::saveFullTree() const
     ValueTree t ("MASTERMIXSTATE");
     t.appendChild (const_cast<AudioProcessorValueTreeState&> (apvts).copyState(), nullptr);
     t.setProperty ("order", orderString(), nullptr);
+    t.setProperty ("engineGen", 2, nullptr);          // génération des moteurs embarqués (2 : EQ à pente continue et seuil automatique)
     t.setProperty ("eqMode", eq.phaseMode.load(), nullptr);
     t.setProperty ("eqQuality", eq.lpQuality.load(), nullptr);
     t.setProperty ("eqFlavour", eq.analogFlavour.load(), nullptr);
@@ -1247,6 +1267,17 @@ void MasterMixProcessor::loadFullTree (const ValueTree& t, bool keepListening)
     eq.phaseMode = (int) t.getProperty ("eqMode", (int) qmix::linearPhase);
     eq.lpQuality = (int) t.getProperty ("eqQuality", 1);
     eq.analogFlavour = (int) t.getProperty ("eqFlavour", 0);
+    if ((int) t.getProperty ("engineGen", 1) < 2)
+    {
+        // Projet d'avant les moteurs actuels : l'EQ convertit lui-même ses bandes (Q, pentes, seuils). Ses bandes dynamiques avaient
+        // un seuil fixe, que le détecteur actuel franchit bien plus souvent (jusqu'à 2 dB de moins en moyenne sur la bande, mesuré) :
+        // elles passent au seuil automatique, qui n'agit que sur les pointes, comme avant.
+        for (int b = 0; b < qmix::kNumBands; ++b)
+        {
+            const auto v = eq.bandValues (b);
+            if (v.used && v.dyn && std::abs (v.range) > 0.005f) { eq.setBandParam (b, "dynauto", 0.0f); eq.setBandParam (b, "thresh", 0.6666667f); }
+        }
+    }
     auto st = t.getChildWithName (apvts.state.getType());
     if (st.isValid())
     {

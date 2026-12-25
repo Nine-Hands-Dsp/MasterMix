@@ -1,5 +1,18 @@
 # MasterMix - historique des modifications
 
+## 1.10.0 (25 déc. 2026)
+
+### Moteurs
+- EQ, console et limiteur mis à jour : QMix 1.7.3, PreMix 1.2.1, LMix 1.3.1 (CompMix inchangé).
+- EQ : mode Phase Naturelle, qualité de phase linéaire en cinq niveaux avec la latence au menu, pentes de 6 à 96 dB/oct puis Brickwall.
+- Bandes dynamiques : bouton Seuil Auto et seuil affiché en dB ; le bouton Dynamique allume la bande à -6 dB de plage, seuil automatique.
+- Assistant : ses bandes dynamiques (sibilances, présence) utilisent le seuil automatique ; elles agissent sur les pointes quel que soit le niveau du mix.
+
+### Compatibilité
+- Les projets et presets d'avant se rouvrent avec les mêmes bandes d'EQ : écart mesuré sur un projet de 9 bandes, 0,25 dB au plus par tiers d'octave, 0,5 dB autour de la bande dynamique.
+- Latence en phase linéaire, qualité moyenne : 8119 échantillons à 48 kHz sur le projet de test, au lieu de 7089.
+- Vérifications : argument state de tools/render.
+
 ## 1.9.2 (25 déc. 2026)
 
 - Plein écran : clic droit > Full Screen affiche MasterMix au plus grand, centré sur fond noir, sur l'écran où se trouve sa fenêtre. Échap, clic droit > Exit Full Screen, double-clic dans une marge noire ou clic dans la fenêtre du DAW pour revenir.
