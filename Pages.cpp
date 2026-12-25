@@ -89,7 +89,7 @@ public:
         for (int i = 0; i < 3; ++i)
             chip (String::fromUTF8 (pl[i]), { 84.0f + 44.0f * i, 6, 41, 16 }, [this, i] { return ed.proc.newBandPlace.load() == pv[i]; },
                   [this, i] { ed.proc.newBandPlace = pv[i]; const int b = ed.proc.selectedBand.load(); if (b >= 0 && ed.proc.eq.bandValues (b).used) ed.proc.eq.setBandParam (b, "place", (float) pv[i]); });
-        static const char* md[3] = { "Minimum", "Phase linéaire", "Analogique" };
+        static const char* md[3] = { "Minimum", "Phase Linéaire", "Analogique" };
         static const int mv[3] = { qmix::zeroLatency, qmix::linearPhase, qmix::analog };
         for (int i = 0; i < 3; ++i)
             chip (String::fromUTF8 (md[i]), { 232.0f + 64.0f * i, 6, 61, 16 }, [this, i] { return ed.proc.eq.phaseMode.load() == mv[i]; },
@@ -805,7 +805,7 @@ public:
             const auto& x = sg[(size_t) i];
             const Colour ac = x.severity == 2 ? col::red : x.severity == 1 ? col::amber : col::eq;
             g.setColour (Colour (0xff11161c)); g.fillRoundedRectangle (c, 6 * k);
-            g.setColour (x.applied ? col::green.withAlpha (0.6f) : col::panelBorder); g.drawRoundedRectangle (c.reduced (0.5f), 6 * k, 1.0f);
+            if (x.applied) { g.setColour (col::green.withAlpha (0.6f)); g.drawRoundedRectangle (c.reduced (0.5f), 6 * k, 1.0f); }
             g.setColour (ac); g.fillEllipse (Rectangle<float> (5 * k, 5 * k).withCentre ({ c.getX() + 9 * k, c.getY() + 12 * k }));
             g.setColour (col::text); g.setFont (ed.font (2, 9.0f * k));
             g.drawText (x.title, Rectangle<float> (c.getX() + 16 * k, c.getY() + 5 * k, c.getWidth() - 80 * k, 13 * k), Justification::centredLeft, true);
@@ -919,10 +919,10 @@ namespace
             knob (ed.mp ("con_mix"), "Mix", { 420, y, 72, 92 }, pct);
             auto toggleSub = [this] (const char* id) { if (auto* p = MasterMixEditor::subParam (ed.proc.console, id)) p->setValueNotifyingHost (p->getValue() > 0.5f ? 0.0f : 1.0f); };
             auto isSub = [this] (const char* id) { auto* p = MasterMixEditor::subParam (ed.proc.console, id); return p != nullptr && p->getValue() > 0.5f; };
-            chip ("Mode bus", { 520, 168, 100, 18 }, [isSub] { return isSub ("bus"); }, [toggleSub] { toggleSub ("bus"); });
+            chip ("Mode Bus", { 520, 168, 100, 18 }, [isSub] { return isSub ("bus"); }, [toggleSub] { toggleSub ("bus"); });
             chip ("Transformateur", { 520, 192, 100, 18 }, [isSub] { return isSub ("xfmr"); }, [toggleSub] { toggleSub ("xfmr"); });
             chip (String::fromUTF8 ("Suréchant. 4x"), { 630, 168, 100, 18 }, [isSub] { return isSub ("os"); }, [toggleSub] { toggleSub ("os"); });
-            chip ("Gain auto", { 630, 192, 100, 18 }, [isSub] { return isSub ("autogain"); }, [toggleSub] { toggleSub ("autogain"); });
+            chip ("Gain Auto", { 630, 192, 100, 18 }, [isSub] { return isSub ("autogain"); }, [toggleSub] { toggleSub ("autogain"); });
         }
         void paintVisual (Graphics& g, float k) override
         {
@@ -1014,8 +1014,8 @@ namespace
             auto& m = ed.proc.multi;
             auto isPhase = [this] (int v) { auto* p = MasterMixEditor::subParam (ed.proc.multi, "phase"); return p != nullptr && (int) std::round (p->convertFrom0to1 (p->getValue())) == v; };
             auto setPhase = [this] (int v) { if (auto* p = MasterMixEditor::subParam (ed.proc.multi, "phase")) p->setValueNotifyingHost (p->convertTo0to1 ((float) v)); };
-            chip ("Phase min.", { 560, 6, 76, 16 }, [isPhase] { return isPhase (0); }, [setPhase] { setPhase (0); });
-            chip (String::fromUTF8 ("Phase linéaire"), { 640, 6, 92, 16 }, [isPhase] { return isPhase (1); }, [setPhase] { setPhase (1); });
+            chip ("Phase Min.", { 560, 6, 76, 16 }, [isPhase] { return isPhase (0); }, [setPhase] { setPhase (0); });
+            chip (String::fromUTF8 ("Phase Linéaire"), { 640, 6, 92, 16 }, [isPhase] { return isPhase (1); }, [setPhase] { setPhase (1); });
             const float y = 150, w = 62, h = 86;
             auto hzF = [] (float v) { return hzStr (v); };
             knob (MasterMixEditor::subParam (m, "peak"), "Peak red.", { 8, y, w, h }, pct);
@@ -1113,7 +1113,7 @@ namespace
     public:
         SatPage (MasterMixEditor& e) : Page (e, MP::mSat)
         {
-            label (String::fromUTF8 ("!BANDE  ·  MAGNÉTOPHONE 1/2\" FAÇON ATR-102"), { 12, 7, 300, 14 });
+            label (String::fromUTF8 ("!BANDE  ·  MAGNÉTOPHONE DE MASTERING 1/2\""), { 12, 7, 300, 14 });
             chip ("15 ips", { 560, 30, 76, 20 }, [this] { return ed.proc.pv ("tape_speed") < 0.5f; }, [this] { ed.proc.setParam ("tape_speed", 0); });
             chip ("30 ips", { 646, 30, 76, 20 }, [this] { return ed.proc.pv ("tape_speed") > 0.5f; }, [this] { ed.proc.setParam ("tape_speed", 1); });
             knob (ed.mp ("tape_drive"), "Drive", { 560, 80, 76, 98 }, db);
@@ -1170,8 +1170,8 @@ namespace
             knob (MasterMixEditor::subParam (l, "clip"), "Clip", { 490, y, w, h }, pct);
             auto isSub = [this] (const char* id) { auto* p = MasterMixEditor::subParam (ed.proc.lim, id); return p != nullptr && p->getValue() > 0.5f; };
             auto toggleSub = [this] (const char* id) { if (auto* p = MasterMixEditor::subParam (ed.proc.lim, id)) p->setValueNotifyingHost (p->getValue() > 0.5f ? 0.0f : 1.0f); };
-            chip ("True peak", { 566, 150, 76, 17 }, [this] { return ed.proc.pv ("lim_tp") > 0.5f; }, [this] { ed.toggleParam ("lim_tp"); });
-            chip ("Retour auto", { 646, 150, 76, 17 }, [isSub] { return isSub ("autoRel"); }, [toggleSub] { toggleSub ("autoRel"); });
+            chip ("True Peak", { 566, 150, 76, 17 }, [this] { return ed.proc.pv ("lim_tp") > 0.5f; }, [this] { ed.toggleParam ("lim_tp"); });
+            chip ("Retour Auto", { 646, 150, 76, 17 }, [isSub] { return isSub ("autoRel"); }, [toggleSub] { toggleSub ("autoRel"); });
             auto* os = chip ("OS", { 566, 172, 76, 17 }, [] { return true; }, [this] { ed.showChoiceMenu (MasterMixEditor::subParam (ed.proc.lim, "os"), String::fromUTF8 ("Suréchantillonnage"), col::limit); });
             os->textFn = [this] { auto* p = MasterMixEditor::subParam (ed.proc.lim, "os"); return "OS " + (p ? p->getCurrentValueAsText() : String()); };
             chip ("Multibande", { 646, 172, 76, 17 }, [isSub] { return isSub ("mb"); }, [toggleSub] { toggleSub ("mb"); });
@@ -1203,13 +1203,13 @@ namespace
             {
                 label ("!SORTIE", { 12, 7, 100, 14 });
                 knob (ed.mp ("lim_ceiling"), "Plafond", { 470, 50, 100, 120 }, [this] (float v) { return String (v, 1) + (ed.proc.pv ("lim_tp") > 0.5f ? " dBTP" : " dB"); }, col::limit);
-                static const char* dn[3] = { "Sans dither", "16 bits", "24 bits" };
+                static const char* dn[3] = { "Sans Dither", "16 bits", "24 bits" };
                 for (int i = 0; i < 3; ++i)
                     chip (dn[i], { 600, 54.0f + 24.0f * i, 110, 18 }, [this, i] { return (int) ed.proc.pv ("lim_dither") == i; }, [this, i] { ed.proc.setParam ("lim_dither", (float) i); });
                 auto isSub = [this] (const char* id) { auto* p = MasterMixEditor::subParam (ed.proc.lim, id); return p != nullptr && p->getValue() > 0.5f; };
-                chip ("Noise shaping", { 600, 134, 110, 18 }, [isSub] { return isSub ("shaping"); },
+                chip ("Noise Shaping", { 600, 134, 110, 18 }, [isSub] { return isSub ("shaping"); },
                       [this] { if (auto* p = MasterMixEditor::subParam (ed.proc.lim, "shaping")) p->setValueNotifyingHost (p->getValue() > 0.5f ? 0.0f : 1.0f); });
-                chip ("True peak", { 600, 158, 110, 18 }, [this] { return ed.proc.pv ("lim_tp") > 0.5f; }, [this] { ed.toggleParam ("lim_tp"); });
+                chip ("True Peak", { 600, 158, 110, 18 }, [this] { return ed.proc.pv ("lim_tp") > 0.5f; }, [this] { ed.toggleParam ("lim_tp"); });
             }
         }
         void paintVisual (Graphics& g, float k) override

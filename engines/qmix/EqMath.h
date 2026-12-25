@@ -53,12 +53,10 @@ namespace qmix
 
     //------------------------------------------------------------------ caractère du mode Analog (comportement de console)
     //  Clean      : les réglages tels quels (Q constant).
-    //  Crisp : égaliseur « 292 Pink Knob » : Q proportionnel au gain sur les cloches (courbes larges
-    //               aux petits gains, Q affiché atteint vers ±18 dB, comme l'égaliseur E au gain maximal) ;
-    //               plateaux plus raides avec léger creux / bosse (undershoot / overshoot) au point de bascule.
-    //  Vintage    : « Q automatically varies with gain on all bands in peaking and shelving modes » (manuel VR
-    //               Legend) : cloches ET plateaux s'élargissent aux petits gains, de façon plus douce que la SSL.
-    //  Interprétation de QMix à partir des documentations (aucune mesure de console fournie).
+    //  Crisp : Q proportionnel au gain sur les cloches (courbes larges aux petits gains, Q affiché atteint
+    //               vers ±18 dB) ; plateaux plus raides avec léger creux / bosse au point de bascule.
+    //  Vintage    : le Q varie avec le gain sur toutes les bandes, cloches et plateaux, qui s'élargissent
+    //               aux petits gains, de façon plus douce que Crisp.
     enum AnalogFlavour { flavourClean = 0, flavourCrisp, flavourVintage, numFlavours };
     inline const char* flavourName (int f) { static const char* n[numFlavours] = { "Clean", "Crisp", "Vintage" }; return n[std::clamp (f, 0, numFlavours - 1)]; }
     inline const char* flavourShort (int f) { static const char* n[numFlavours] = { "ANALOG", "CRISP", "VINTAGE" }; return n[std::clamp (f, 0, numFlavours - 1)]; }

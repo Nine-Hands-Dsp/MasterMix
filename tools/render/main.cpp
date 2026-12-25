@@ -156,6 +156,81 @@ int main (int argc, char** argv)
     }
 
     //------------------------------------------------------------------ 0 bis. sûreté du moteur (argument « safe »)
+    //------------------------------------------------------------------ argument « meter » : justesse des mesures et tenue du plafond
+    if (argc > 2 && String (argv[2]) == "meter")
+    {
+        std::printf ("MESURES ET PLAFOND\n");
+        auto pump = [] (int ms) { MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+        const double PI2 = 2.0 * MathConstants<double>::pi;
+        auto integ = [] (MasterMixProcessor& q) { uint32_t h[lmix::Loudness::kBins]; lmix::Loudness::snapshot (q.loudOut.hist, h); return lmix::Loudness::integrated (h); };
+        auto lraOf = [] (MasterMixProcessor& q) { uint32_t h[lmix::Loudness::kBins]; lmix::Loudness::snapshot (q.loudOut.histS, h); return lmix::Loudness::range (h); };
+        auto neutral = [&] (MasterMixProcessor& q, double rate) { q.prepareToPlay (rate, 512); pump (100); for (auto* id : { "con_on", "eq_on", "comp_on", "mb_on", "st_on", "sat_on", "lim_on" }) q.setParam (id, 0); pump (300); };
+        auto sine = [&] (MasterMixProcessor& q, double rate, double f, double db, double sec, double phase = 0.0)
+        {
+            AudioBuffer<float> b (2, 512); MidiBuffer midi; static int64 ph = 0; const double a = std::pow (10.0, db / 20.0), w = PI2 * f / rate;
+            for (int k = 0; k < (int) (sec * rate / 512); ++k)
+            {
+                for (int i = 0; i < 512; ++i, ++ph) { const float v = (float) (a * std::sin (w * (double) ph + phase)); b.setSample (0, i, v); b.setSample (1, i, v); }
+                q.processBlock (b, midi); if ((k & 63) == 0) pump (1);
+            }
+        };
+        // crête vraie indépendante : sinus cardinal fenêtré, 8 points entre deux échantillons
+        auto truePeak = [] (const std::vector<float>& x)
+        {
+            const int T = 32; double mx = 0; std::vector<double> k ((size_t) (8 * 2 * T));
+            for (int ph = 0; ph < 8; ++ph) for (int j = 0; j < 2 * T; ++j)
+            {
+                const double t = (double) (j - T + 1) - ph / 8.0, w = 0.5 + 0.5 * std::cos (MathConstants<double>::pi * t / T);
+                k[(size_t) (ph * 2 * T + j)] = (std::abs (t) < 1e-9 ? 1.0 : std::sin (MathConstants<double>::pi * t) / (MathConstants<double>::pi * t)) * (std::abs (t) < T ? w : 0.0);
+            }
+            for (size_t i = (size_t) T; i + (size_t) T < x.size(); ++i)
+                for (int ph = 0; ph < 8; ++ph) { double s = 0; const double* kk = &k[(size_t) (ph * 2 * T)]; for (int j = 0; j < 2 * T; ++j) s += kk[j] * x[i - (size_t) T + 1 + (size_t) j]; mx = std::max (mx, std::abs (s)); }
+            return 20.0 * std::log10 (mx + 1e-12);
+        };
+        { MasterMixProcessor q; neutral (q, fs); q.resetMeters = true; sine (q, fs, 997.0, -23.0, 30.0);
+          std::printf ("  sinus 997 Hz -23 dBFS : integre %.2f LUFS (attendu -23.0), momentane %.2f, court terme %.2f\n", integ (q), q.momentary.load(), q.shortTerm.load()); }
+        { MasterMixProcessor q; neutral (q, fs); q.resetMeters = true; sine (q, fs, 997.0, -36.0, 10.0); sine (q, fs, 997.0, -23.0, 60.0); sine (q, fs, 997.0, -36.0, 10.0);
+          std::printf ("  porte relative (-36 / -23 / -36 dBFS) : integre %.2f LUFS (attendu -23.0)\n", integ (q)); }
+        { MasterMixProcessor q; neutral (q, fs); q.resetMeters = true; sine (q, fs, 997.0, -20.0, 20.0); sine (q, fs, 997.0, -30.0, 20.0);
+          std::printf ("  LRA (-20 puis -30 dBFS) : %.1f LU (attendu 10)\n", lraOf (q)); }
+        for (double rate : { 44100.0, 48000.0, 96000.0 })
+        { MasterMixProcessor q; neutral (q, rate); q.resetMeters = true; sine (q, rate, rate / 4.0, 0.0, 3.0, MathConstants<double>::pi / 4.0);
+          std::printf ("  true peak, sinus fs/4 dephase de 45 deg a %.1f kHz : %.2f dBTP (attendu 0.0, crete echantillon -3.01)\n", rate / 1000.0, mm::gainToDb (q.truePeakMax.load() + 1e-12)); }
+        // tenue du plafond : mix pousse de 9 dB dans le limiteur, tous styles
+        for (double rate : { 44100.0, 48000.0, 96000.0 })
+            for (int st = 0; st < lmix::numStyles; ++st)
+            {
+                if (rate != 48000.0 && st != (int) lmix::modern && st != 0) continue;
+                for (int dith = 0; dith < (rate == 48000.0 ? 2 : 1); ++dith)
+                {
+                    MasterMixProcessor q; q.prepareToPlay (rate, 512); pump (100);
+                    q.setParam ("lim_style", (float) st); q.setParam ("lim_gain", 9.0f); q.setParam ("lim_dither", (float) dith); pump (300);
+                    TestMix tm (rate); std::vector<float> o; run (q, tm, 3.0); q.resetMeters = true; run (q, tm, 14.0, 512, &o);
+                    std::printf ("  plafond -1 dBTP, %s, %.1f kHz%s : crete vraie %.2f dBTP (mesure du plugin %.2f), integre %.1f LUFS\n", lmix::styleName (st), rate / 1000.0,
+                                 dith ? ", dither 16 bits" : "", truePeak (o), mm::gainToDb (q.truePeakMax.load() + 1e-12), integ (q));
+                }
+            }
+        // dither après la garde : la sortie est sur la grille 16 bits, plafond tenu
+        {
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100);
+            q.setParam ("lim_gain", 9.0f); q.setParam ("lim_dither", 1.0f); pump (300);
+            TestMix tm (fs); std::vector<float> o; run (q, tm, 3.0); run (q, tm, 6.0, 512, &o);
+            int off = 0; double mx = 0; for (float v : o) { const double g = (double) v * 32768.0; if (std::abs (g - std::round (g)) > 1e-3) ++off; mx = std::max (mx, (double) std::abs (v)); }
+            std::printf ("  dither 16 bits : %d echantillons hors de la grille 16 bits sur %d, crete %.2f dBFS\n", off, (int) o.size(), 20.0 * std::log10 (mx));
+        }
+        // écoute au niveau des plateformes : baisse à l'écoute, rien à l'export
+        {
+            MasterMixProcessor q; q.prepareToPlay (fs, 512); pump (100); q.setParam ("lim_gain", 9.0f); pump (300);
+            auto rmsDb = [] (const std::vector<float>& v) { double e = 0; for (float x : v) e += (double) x * x; return 10.0 * std::log10 (e / (double) v.size() + 1e-20); };
+            TestMix tm (fs); std::vector<float> a, b, c; run (q, tm, 3.0); q.resetMeters = true; run (q, tm, 12.0, 512, &a);
+            const double I = integ (q);
+            q.normListen = true; run (q, tm, 3.0); run (q, tm, 12.0, 512, &b);
+            q.setNonRealtime (true); run (q, tm, 3.0); run (q, tm, 12.0, 512, &c); q.setNonRealtime (false);
+            std::printf ("  ecoute plateforme (cible -14) : master %.1f LUFS, baisse annoncee %.1f dB, mesuree %.1f dB a l'ecoute, %.1f dB a l'export\n", I, q.normDb.load(), rmsDb (b) - rmsDb (a), rmsDb (c) - rmsDb (a));
+        }
+        return 0;
+    }
+
     if (argc > 2 && String (argv[2]) == "safe")
     {
         std::printf ("SÛRETÉ DU MOTEUR\n");
@@ -704,6 +779,20 @@ int main (int argc, char** argv)
         for (int k = 0; k < 4; ++k) ed->timerCallback();
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
         File fl (outDir + "/mm_1600_info.png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os);
+    }
+    // saisie d'une valeur au clavier sur un potard (plafond) : la valeur tapée est bien appliquée
+    {
+        std::unique_ptr<MasterMixEditor> ed (dynamic_cast<MasterMixEditor*> (p.createEditor()));
+        ed->setSize (1600, 900);
+        auto* cp = p.apvts.getParameter ("lim_ceiling");
+        ed->beginValueEntry (cp, { 1380, 690, 100, 100 });
+        for (int k = 0; k < 4; ++k) ed->timerCallback();
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+        File fl (outDir + "/mm_1600_value.png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os);
+        ed->valueBox->setText ("-0,3", false); ed->valueBox->onReturnKey();
+        MessageManager::getInstance()->runDispatchLoopUntil (100);
+        std::printf ("saisie au clavier « -0,3 » sur le plafond : %.2f dB (attendu -0.30), boite fermee %d\n", p.pv ("lim_ceiling"), ed->valueBox == nullptr ? 1 : 0);
+        p.setParam ("lim_ceiling", -1.0f);
     }
     std::printf ("ok\n");
     return 0;

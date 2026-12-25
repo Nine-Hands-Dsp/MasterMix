@@ -10,11 +10,12 @@
 #include "engines/lmix/PluginProcessor.h"
 #include "engines/compmix/PluginProcessor.h"
 #include "engines/premix/PluginProcessor.h"
+#include "TruePeakGuard.h"
 
 //==============================================================================
 //  MasterMix (NINE HANDS | DSP) : suite de mastering en un seul plugin
 //  ENTRÉE -> [CONSOLE (PreMix) · EQ (QMix + tonalité Baxandall) · COMP (CompMix opto -> VCA -> transfo)
-//             · MULTI (CompMix multibande) · STÉRÉO (imageur) · SAT (bande ATR)]  (ordre réglable)
+//             · MULTI (CompMix multibande) · STÉRÉO (imageur) · SAT (bande)]  (ordre réglable)
 //          -> LIMIT (LMix, true peak, dither) -> écoute (gain match, delta, mono / M / S, référence)
 //==============================================================================
 class MasterMixProcessor : public juce::AudioProcessor, private juce::Timer
@@ -87,6 +88,14 @@ public:
     lmix::Loudness loudOut, loudIn;
     std::atomic<float> momentary { -200.0f }, shortTerm { -200.0f }, truePeakMax { 0.0f }, matchDb { 0.0f };
     std::atomic<bool> resetMeters { false };
+    // garde de crête vraie (après le limiteur) et dither de sortie (après la garde)
+    mm::TruePeakGuard tpGuard;
+    lmix::Dither outDither;
+    std::atomic<float> guardGr { 0.0f };
+    // mesures remises à zéro au démarrage de la lecture ; écoute au niveau de lecture des plateformes (cible choisie)
+    std::atomic<bool> resetOnPlay { true }, normListen { false };
+    std::atomic<float> normDb { 0.0f };
+    bool wasPlaying = false; double normSm = 1.0; int normCount = 0;
     std::atomic<double> currentRate { 48000.0 };
     std::atomic<int> latencyNow { 0 };
 

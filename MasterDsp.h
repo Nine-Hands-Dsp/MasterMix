@@ -12,7 +12,7 @@
 //   - Entrée          : gain, inversion de polarité L / R, balance
 //   - Tonalité        : plateaux Baxandall du premier ordre (phase cohérente, pente douce 6 dB/oct)
 //                       « Tonalité » = inclinaison autour de ~1 kHz, « Air » = plateau aigu à 10 kHz
-//   - VCA discret     : deuxième étage de compression façon section discrète du Shadow Hills
+//   - VCA discret     : deuxième étage de compression à VCA discret
 //                       Mastering Compressor (après l'opto) : ratios 1.2:1 à 20:1 à crans,
 //                       attaques et retours à crans, retour « Dual » (deux constantes de temps),
 //                       filtre de sidechain 90 Hz, genou doux, mélange parallèle
@@ -21,7 +21,7 @@
 //                       Iron   : léger relief vers 110 Hz, harmoniques paires (étage classe A)
 //                       Steel  : léger relief vers 40 Hz, ouvert et détaillé, plus d'harmoniques
 //                       saturation du noyau dépendante de la fréquence (le flux croît quand la fréquence baisse)
-//   - Bande           : magnétophone de mastering 1/2" façon ATR-102 à 15 ou 30 ips :
+//   - Bande           : magnétophone de mastering 1/2" à 15 ou 30 ips :
 //                       bosse de tête, haut du spectre, saturation douce avec pré / désaccentuation
 //                       (les aigus se compriment avant les basses, comme sur une vraie bande)
 //   - Imageur         : largeur M/S et basses en mono par filtre elliptique (passe-haut sur le Side,
@@ -164,7 +164,7 @@ namespace mm
         }
     };
 
-    //------------------------------------------------------------------ VCA discret (2e étage façon Shadow Hills)
+    //------------------------------------------------------------------ VCA discret (2e étage)
     struct VcaComp
     {
         static constexpr int kRatios = 8, kAttacks = 6, kReleases = 6;
@@ -205,7 +205,7 @@ namespace mm
         }
     };
 
-    //------------------------------------------------------------------ Vari-Mu à lampes (façon Manley Variable Mu, version mastering)
+    //------------------------------------------------------------------ Vari-Mu à lampes (version mastering)
     //  Le gain d'une lampe à pente variable baisse quand sa polarisation augmente : le taux de compression
     //  croît avec le niveau (genou très large, ~1.5:1 au seuil puis vers 6:1 au-delà de 15 dB). Étage push-pull :
     //  les harmoniques paires s'annulent, une légère 3e apparaît avec la réduction de gain.
@@ -345,7 +345,7 @@ namespace mm
         }
     };
 
-    //------------------------------------------------------------------ bande 1/2" façon ATR-102 (à appeler au double de la fréquence)
+    //------------------------------------------------------------------ bande 1/2" (à appeler au double de la fréquence)
     struct Tape
     {
         double fs = 96000, h[2] {}, aH = 0.5, drv = 1, drvT = 1, mixS = 0, aS = 0.001, mixDesigned = -1;

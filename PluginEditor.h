@@ -187,7 +187,9 @@ public:
     std::unique_ptr<juce::Component> loadDialog;
     juce::String moduleName (int m) const;
     void showMainMenu();
-    void showParamMidiMenu (juce::RangedAudioParameter* p, const juce::String& title);
+    void showParamMidiMenu (juce::RangedAudioParameter* p, const juce::String& title, juce::Component* knob = nullptr);
+    void beginValueEntry (juce::RangedAudioParameter* p, juce::Rectangle<int> knobArea);
+    std::unique_ptr<juce::TextEditor> valueBox;
     void showChoiceMenu (juce::RangedAudioParameter* p, const juce::String& title, juce::Colour c);
     juce::PopupMenu::Options menuAt() const;
     void askRepaint (juce::Rectangle<int> r);

@@ -159,7 +159,8 @@ void Knob::mouseDown (const MouseEvent& e)
 {
     touchPill();
     if (param == nullptr) return;
-    if (e.mods.isPopupMenu()) { ed.showParamMidiMenu (param, param->getName (64)); return; }
+    if (e.mods.isPopupMenu()) { ed.showParamMidiMenu (param, param->getName (64), this); return; }
+    if (e.mods.isCommandDown()) { att->setValueAsCompleteGesture (param->convertFrom0to1 (param->getDefaultValue())); return; }
     dragging = true; dragStart = norm;
     att->beginGesture();
     e.source.enableUnboundedMouseMovement (true);
@@ -263,7 +264,7 @@ String ChainStrip::subtitle (int m) const
         }
         case MasterMixProcessor::mMulti:   return String::fromUTF8 ("4 bandes · opto");
         case MasterMixProcessor::mStereo:  return String ((int) std::round (p.pv ("st_width"))) + String::fromUTF8 (" % · ") + txt ("st_mono");
-        case MasterMixProcessor::mSat:     return String::fromUTF8 ("ATR · ") + txt ("tape_speed");
+        case MasterMixProcessor::mSat:     return String::fromUTF8 ("1/2\" · ") + txt ("tape_speed");
         case MasterMixProcessor::mLimit:   return txt ("lim_style") + String::fromUTF8 (" · ") + String (p.pv ("lim_ceiling"), 1) + (p.pv ("lim_tp") > 0.5f ? " dBTP" : " dB");
         case MasterMixProcessor::mOut:     return txt ("lim_dither");
         default: return {};
@@ -321,8 +322,7 @@ void ChainStrip::paint (Graphics& g)
             g.setColour (col::accent);
             g.fillRect (Rectangle<float> (r.getX() - 5.5f * s, r.getY(), 2.0f * s, r.getHeight()));
         }
-        g.setColour (isSel ? c : col::panelBorder);
-        g.drawRoundedRectangle (r.reduced (0.5f), 6.0f * s, 1.0f);
+        if (isSel) { g.setColour (c); g.drawRoundedRectangle (r.reduced (0.5f), 6.0f * s, 1.0f); }
         const float alpha = on && ! soloOff ? 1.0f : 0.45f;
         auto in = r.reduced (8.0f * s, 6.0f * s);
         g.setFont (ed.font (2, 7.0f * s).withExtraKerningFactor (0.2f));
@@ -527,7 +527,7 @@ void Meters::paint (Graphics& g)
     const double TPC = ed.proc.codecTp.load();
     struct Row { const char* n; double v; const char* u; Colour c; bool big; };
     const Row rows[6] = { { "INTÉGRÉ", integrated, "LUFS", col::accent, true }, { "COURT TERME", S, "LUFS", col::text, false }, { "MOMENTANÉ", M, "LUFS", col::text, false },
-                          { codec ? "TP APRÈS CODEC" : "TRUE PEAK", codec ? TPC : TP, "dBTP", codec ? col::amber : col::red, false }, { "LRA", lra, "LU", col::text, false }, { "PLR", TP - integrated, "dB", col::text, false } };
+                          { codec ? "TP APRÈS CODEC" : "TRUE PEAK", codec ? TPC : TP, "dBTP", codec ? (TPC > -0.05 ? col::red : col::amber) : (TP > (double) ed.proc.pv ("lim_ceiling") + 0.05 ? col::red : col::text), false }, { "LRA", lra, "LU", col::text, false }, { "PLR", TP - integrated, "dB", col::text, false } };
     float y = 28.0f * s;
     for (int i = 0; i < 6; ++i)
     {
@@ -576,18 +576,25 @@ void Meters::paint (Graphics& g)
 
 void Meters::mouseDown (const MouseEvent& e)
 {
-    if (targetRect().contains (e.position) || e.mods.isPopupMenu())
+    if (! targetRect().contains (e.position) && ! e.mods.isPopupMenu())
+    {
+        // clic sur les valeurs : remise à zéro des mesures
+        if (e.position.y < 170.0f * ed.sc()) { ed.proc.resetMeters = true; ed.showStatus (String::fromUTF8 ("MESURES REMISES À ZÉRO")); }
+        return;
+    }
     {
         PopupMenu m; m.setLookAndFeel (&ed.menuLnf);
         MmMenu::addHeader (m, ed.fonts, MmMenu::icoAnalyzer, col::accent, "Loudness target", String::fromUTF8 ("Repère d'affichage seulement"));
         const auto& t = LmixProcessor::targets();
         for (int i = 0; i < (int) t.size(); ++i) m.addItem (1 + i, t[(size_t) i].name, true, ed.proc.targetIdx.load() == i);
         m.addSeparator();
-        m.addItem (100, "Reset loudness meters");
+        m.addItem (100, "Reset Loudness Meters");
+        m.addItem (101, "Reset On Play", true, ed.proc.resetOnPlay.load());
         m.showMenuAsync (ed.menuAt(), [this] (int r)
         {
             if (r >= 1 && r < 100) ed.proc.targetIdx = r - 1;
             else if (r == 100) ed.proc.resetMeters = true;
+            else if (r == 101) ed.proc.resetOnPlay = ! ed.proc.resetOnPlay.load();
             repaint();
         });
     }
@@ -666,7 +673,7 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
     midiFor (addChip (String::fromUTF8 ("Ø R"), { 72, 506, 42, 15 }, col::accent, [this] { return proc.pv ("in_invR") > 0.5f; }, [this] { toggleParam ("in_invR"); }), "in_invR");
     addChip ("Mono", { 118, 506, 42, 15 }, col::accent, [this] { return (int) proc.pv ("mon_listen") == 1; },
              [this] { proc.setParam ("mon_listen", (int) proc.pv ("mon_listen") == 1 ? 0.0f : 1.0f); });
-    midiFor (addChip ("Gain match", { 196, 506, 64, 16 }, col::accent, [this] { return proc.pv ("mon_match") > 0.5f; }, [this] { toggleParam ("mon_match"); }), "mon_match");
+    midiFor (addChip ("Gain Match", { 196, 506, 64, 16 }, col::accent, [this] { return proc.pv ("mon_match") > 0.5f; }, [this] { toggleParam ("mon_match"); }), "mon_match");
     midiFor (addChip ("Delta", { 264, 506, 50, 16 }, col::accent, [this] { return proc.pv ("mon_delta") > 0.5f; }, [this] { toggleParam ("mon_delta"); }), "mon_delta");
     addChip ("Side", { 318, 506, 44, 16 }, col::accent, [this] { return (int) proc.pv ("mon_listen") == 2; },
              [this] { proc.setParam ("mon_listen", (int) proc.pv ("mon_listen") == 2 ? 0.0f : 2.0f); });
@@ -706,25 +713,40 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
     }
     // écoute codec (simulation)
     {
-        auto* codec = addChip ("Codec", { 636, 506, 88, 16 }, col::amber, [this] { return proc.codecMode.load() > 0; }, [this]
+        auto* codec = addChip ("Plateforme", { 636, 506, 88, 16 }, col::amber, [this] { return proc.codecMode.load() > 0 || proc.normListen.load(); }, [this]
         {
+            const auto& tg = LmixProcessor::targets()[(size_t) jlimit (0, (int) LmixProcessor::targets().size() - 1, proc.targetIdx.load())];
             PopupMenu m; m.setLookAndFeel (&menuLnf);
-            MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::amber, String::fromUTF8 ("Écoute codec"), String::fromUTF8 ("Simulation, pas un encodeur"));
-            m.addItem (1, String::fromUTF8 ("Coupée"), true, proc.codecMode.load() == 0);
+            MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::amber, String::fromUTF8 ("Écoute plateforme"), String::fromUTF8 ("Simulation, ignorée à l'export"));
+            m.addItem (10, String::fromUTF8 ("Niveau De Lecture (cible ") + String (tg.lufs, 0) + " LUFS)", true, proc.normListen.load());
+            m.addSeparator();
+            m.addItem (1, String::fromUTF8 ("Codec Coupé"), true, proc.codecMode.load() == 0);
             m.addItem (2, String::fromUTF8 ("MP3 128 kb/s (coupure 16 kHz)"), true, proc.codecMode.load() == 1);
             m.addItem (3, String::fromUTF8 ("AAC 256 kb/s (coupure 19,5 kHz)"), true, proc.codecMode.load() == 2);
             m.showMenuAsync (menuAt(), [this] (int r)
             {
                 if (r < 1) return;
+                if (r == 10)
+                {
+                    proc.normListen = ! proc.normListen.load();
+                    showStatus (proc.normListen.load() ? String::fromUTF8 ("ÉCOUTE AU NIVEAU DES PLATEFORMES : ") + String (proc.normDb.load(), 1) + " dB" : String::fromUTF8 ("NIVEAU DE LECTURE COUPÉ"));
+                    return;
+                }
                 proc.codecMode = r - 1;
                 showStatus (r == 1 ? String::fromUTF8 ("ÉCOUTE CODEC COUPÉE") : String::fromUTF8 ("ÉCOUTE ") + String (MasterMixProcessor::codecName (r - 1)).toUpperCase());
             });
         });
-        codec->textFn = [this] { const int c = proc.codecMode.load(); return c == 1 ? String ("MP3 128") : c == 2 ? String ("AAC 256") : String::fromUTF8 ("Codec ▾"); };
+        codec->textFn = [this]
+        {
+            const int c = proc.codecMode.load(); const bool nl = proc.normListen.load();
+            String t = c == 1 ? String ("MP3 128") : c == 2 ? String ("AAC 256") : String();
+            if (nl) t << (t.isEmpty() ? "" : " ") << String (proc.normDb.load(), 1) << " dB";
+            return t.isEmpty() ? String::fromUTF8 ("Plateforme ▾") : t;
+        };
     }
     addChip ("A", { 822, 15, 20, 16 }, col::accent, [this] { return proc.abSlot.load() == 0; }, [this] { proc.switchAB (0); showStatus ("A"); });
     addChip ("B", { 846, 15, 20, 16 }, col::accent, [this] { return proc.abSlot.load() == 1; }, [this] { proc.switchAB (1); showStatus ("B"); });
-    midiFor (addChip ("True peak", { 778, 506, 54, 15 }, col::limit, [this] { return proc.pv ("lim_tp") > 0.5f; }, [this] { toggleParam ("lim_tp"); }), "lim_tp");
+    midiFor (addChip ("True Peak", { 778, 506, 54, 15 }, col::limit, [this] { return proc.pv ("lim_tp") > 0.5f; }, [this] { toggleParam ("lim_tp"); }), "lim_tp");
     addChip ("16 bits", { 836, 506, 50, 15 }, col::limit, [this] { return (int) proc.pv ("lim_dither") == 1; },
              [this] { proc.setParam ("lim_dither", (int) proc.pv ("lim_dither") == 1 ? 0.0f : 1.0f); });
     addChip ("24 bits", { 890, 506, 50, 15 }, col::limit, [this] { return (int) proc.pv ("lim_dither") == 2; },
@@ -869,7 +891,7 @@ void MasterMixEditor::paint (Graphics& g)
     g.drawText ("SORTIE", Rectangle<float> (780 * s, 386 * s, 100 * s, 12 * s), Justification::centredLeft, false);
     g.setColour (col::label);
     g.setFont (font (0, 6.6f * s));
-    g.drawText (String::fromUTF8 ("Gain match : aussi par module coupé. Écoutes ignorées à l'export hors temps réel"),
+    g.drawText (String::fromUTF8 ("Clic droit sur un potard : saisir la valeur. Écoutes ignorées à l'export hors temps réel"),
                 Rectangle<float> (430 * s, 386 * s, 320 * s, 12 * s), Justification::centredRight, false);
     // écart à la cible de sonie (rappel)
     {
@@ -982,23 +1004,73 @@ void MasterMixEditor::loadReference()
 void MasterMixEditor::showStatus (const String& s) { status = s; statusTime = nowS(); }
 PopupMenu::Options MasterMixEditor::menuAt() const { return PopupMenu::Options().withMousePosition(); }
 
-void MasterMixEditor::showParamMidiMenu (RangedAudioParameter* p, const String& title)
+void MasterMixEditor::showParamMidiMenu (RangedAudioParameter* p, const String& title, Component* knob)
 {
     if (p == nullptr) return;
     const int pi = proc.paramIndexOf (p->paramID);
-    if (pi < 0) return;                       // réglage interne d'un moteur : pas de MIDI Learn
-    const int cc = proc.ccForParam (pi);
+    const int steps = p->getNumSteps();
+    const bool typed = knob != nullptr && ! (steps > 1 && steps < 40);      // un sélecteur à crans ne se saisit pas
+    if (pi < 0 && ! typed) return;            // réglage interne d'un moteur : pas de MIDI Learn
+    const int cc = pi >= 0 ? proc.ccForParam (pi) : -1;
     PopupMenu m; m.setLookAndFeel (&menuLnf);
-    MmMenu::addHeader (m, fonts, MmMenu::icoMidi, col::accent, title, cc >= 0 ? "CC " + String (cc) : String ("No MIDI"));
-    m.addItem (1, "MIDI Learn");
-    m.addItem (2, "Clear MIDI", cc >= 0);
-    if (proc.learnParam.load() >= 0) m.addItem (3, "Cancel MIDI learn");
-    m.showMenuAsync (menuAt(), [this, pi] (int r)
+    MmMenu::addHeader (m, fonts, MmMenu::icoMidi, col::accent, title, pi < 0 ? p->getCurrentValueAsText() : cc >= 0 ? "CC " + String (cc) : String ("No MIDI"));
+    if (typed) m.addItem (4, "Enter Value...");
+    if (typed) m.addItem (5, "Reset To Default");
+    if (pi >= 0)
+    {
+        if (typed) m.addSeparator();
+        m.addItem (1, "MIDI Learn");
+        m.addItem (2, "Clear MIDI", cc >= 0);
+        if (proc.learnParam.load() >= 0) m.addItem (3, "Cancel MIDI Learn");
+    }
+    Component::SafePointer<Component> sk (knob);
+    m.showMenuAsync (menuAt(), [this, pi, p, sk] (int r)
     {
         if (r == 1) { proc.learnParam = pi; }
         else if (r == 2) proc.clearMidiFor (pi);
         else if (r == 3) proc.learnParam = -1;
+        else if (r == 4 && sk != nullptr) beginValueEntry (p, getLocalArea (sk.getComponent(), sk->getLocalBounds()));
+        else if (r == 5) { p->beginChangeGesture(); p->setValueNotifyingHost (p->getDefaultValue()); p->endChangeGesture(); }
     });
+}
+
+// Saisie d'une valeur au clavier, à la place du potard : Entrée valide, Échap ou un clic ailleurs annule.
+void MasterMixEditor::beginValueEntry (RangedAudioParameter* p, Rectangle<int> knobArea)
+{
+    if (p == nullptr) return;
+    const float s = sc();
+    valueBox = std::make_unique<TextEditor>();
+    auto& t = *valueBox;
+    t.setFont (font (3, 11.0f * s));
+    t.setJustification (Justification::centred);
+    t.setColour (TextEditor::backgroundColourId, Colour (0xff0b0e12));
+    t.setColour (TextEditor::textColourId, Colours::white);
+    t.setColour (TextEditor::highlightColourId, col::accent.withAlpha (0.45f));
+    t.setColour (TextEditor::outlineColourId, col::accent);
+    t.setColour (TextEditor::focusedOutlineColourId, col::accent);
+    t.setColour (CaretComponent::caretColourId, Colours::white);
+    t.setPopupMenuEnabled (false);
+    t.setSelectAllWhenFocused (true);
+    t.setText (p->getCurrentValueAsText(), false);
+    const int w = roundToInt (76.0f * s), h = roundToInt (19.0f * s);
+    t.setBounds (Rectangle<int> (w, h).withCentre (knobArea.getCentre()).constrainedWithin (getLocalBounds()));
+    addAndMakeVisible (t);
+    t.grabKeyboardFocus();
+    Component::SafePointer<MasterMixEditor> self (this);
+    auto close = [self] { MessageManager::callAsync ([self] { if (self != nullptr) self->valueBox.reset(); }); };
+    t.onEscapeKey = close;
+    t.onFocusLost = close;
+    t.onReturnKey = [self, p, close]
+    {
+        if (self == nullptr || self->valueBox == nullptr) return;
+        const String txt = self->valueBox->getText().trim().replaceCharacter (',', '.');
+        if (txt.containsAnyOf ("0123456789"))
+        {
+            const float v = jlimit (0.0f, 1.0f, p->getValueForText (txt));
+            p->beginChangeGesture(); p->setValueNotifyingHost (v); p->endChangeGesture();
+        }
+        close();
+    };
 }
 
 void MasterMixEditor::showChoiceMenu (RangedAudioParameter* p, const String& title, Colour c)
@@ -1026,7 +1098,7 @@ void MasterMixEditor::showMainMenu()
     ref.addItem (110, "Load reference...");
     ref.addItem (111, "Clear reference", proc.hasReference());
     midi.addItem (160, "Right-click a knob or button to learn", false, false);
-    if (proc.learnParam.load() >= 0) midi.addItem (161, "Cancel MIDI learn");
+    if (proc.learnParam.load() >= 0) midi.addItem (161, "Cancel MIDI Learn");
     midi.addItem (162, "Clear all MIDI");
     static const char* sz[3] = { "60 %", "75 %", "100 %" };
     const int defSz = nhsize::defaultIndex ("MasterMix", 3);

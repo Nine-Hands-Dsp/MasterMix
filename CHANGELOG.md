@@ -1,5 +1,25 @@
 # MasterMix - historique des modifications
 
+## 1.7.0 (25 déc. 2026)
+
+### Rendu
+- Garde de crête vraie après le limiteur (avec True Peak) : la crête réelle, mesurée plus finement que la norme, dépassait le plafond de 0,13 à 0,33 dB selon le style sur le mix de test poussé de 9 dB ; elle le dépasse maintenant de 0,02 dB au plus (44,1, 48 et 96 kHz), à sonie égale. Latence : +2,3 ms.
+- Dither déplacé après la garde, en toute fin de chaîne : la sortie reste exactement sur la grille 16 ou 24 bits (0 échantillon hors grille sur le test).
+
+### Mesures
+- Les mesures de sonie et de true peak repartent de zéro à chaque démarrage de la lecture (Reset On Play, décochable dans le menu de CIBLE) et d'un clic sur les valeurs.
+- True peak affiché en rouge seulement au-dessus du plafond réglé (il l'était en permanence).
+- Mesures vérifiées : sinus 997 Hz à -23 dBFS lu -23,00 LUFS, porte relative -23,02 LUFS, LRA 10,0 LU pour 10 attendus, true peak d'un sinus fs/4 déphasé lu 0,04 dBTP pour 0,0 (44,1, 48 et 96 kHz).
+
+### Écoute
+- Bouton Plateforme (ancien Codec) : Niveau De Lecture baisse l'écoute comme la normalisation de sonie, jusqu'à la cible choisie, référence comprise ; la baisse s'affiche sur le bouton. Test : master à -8,7 LUFS, cible -14 : -5,3 dB à l'écoute, rien à l'export.
+
+### Ergonomie
+- Saisie d'une valeur au clavier : clic droit sur un potard > Enter Value (Entrée valide, Échap annule, virgule ou point). Reset To Default au même menu ; Ctrl / Cmd + clic remet aussi la valeur par défaut.
+- Cadres retirés autour des panneaux, des modules et des boutons éteints ; il n'en reste que sur l'élément actif et les écrans.
+- Noms des réglages avec une majuscule à chaque mot (Gain Match, True Peak, Noise Shaping, Phase Linéaire, Mode Bus…).
+- Vérifications : argument meter de tools/render.
+
 ## 1.6.1 (20 déc. 2026)
 - Nom de fabricant « Nine Hands DSP » au lieu de « NINE HANDS | DSP » : REAPER range désormais le plugin dans le dossier « Nine Hands DSP » (il coupait l'ancien nom au « | » et affichait « NINE HANDS »). Les projets existants retrouvent le plugin normalement.
 
@@ -35,7 +55,7 @@
 
 ### Assistant
 - Nouveaux contrôles : mix qui penche à gauche ou à droite (à valider à l'oreille, hors « Tout appliquer »), master qui fond en mono (niveau perdu en mono), analyse trop courte (moins de 45 s), master plus fort que le plan.
-- « Sur les plateformes » : après le contrôle du master, de combien Spotify, YouTube, Tidal, Amazon Music (-14 LUFS) et Apple Music (-16 LUFS) baisseront ou remonteront le master. Information, pas une cible.
+- « Sur les plateformes » : après le contrôle du master, de combien les plateformes à -14 LUFS et Apple Music (-16 LUFS) baisseront ou remonteront le master. Information, pas une cible.
 - Perte en mono et balance ajoutées aux mesures de la fiche PDF.
 
 ### Moteur audio

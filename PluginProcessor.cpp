@@ -129,7 +129,6 @@ MasterMixProcessor::MasterMixProcessor()
     addLink ("lim_style", lim, "style");
     addLink ("lim_transient", lim, "transient");
     addLink ("lim_tp", lim, "truePeak");
-    addLink ("lim_dither", lim, "dither");
     forceMasterToSubs();
     startTimerHz (30);
 }
@@ -183,6 +182,7 @@ void MasterMixProcessor::forceMasterToSubs()
 {
     for (auto& k : links) { const float vm = k->m->getValue(); k->lastM = vm; k->lastS = vm; k->s->setValueNotifyingHost (vm); }
     for (auto& v : lastPow) v = -1.0f;
+    setSubParam (lim, "dither", 0.0f);          // le dither est fait par MasterMix, après la garde de crête vraie
 }
 
 void MasterMixProcessor::setSubParam (AudioProcessor& p, const String& id, float realValue)
@@ -312,6 +312,7 @@ void MasterMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     compLatency = (int) std::lround (compOs->getLatencyInSamples());
     satLatency  = (int) std::lround (satOs->getLatencyInSamples());
     loudOut.prepare (sr); loudIn.prepare (sr); loudCodec.prepare (sr);
+    tpGuard.prepare (sr); outDither.reset(); normSm = 1.0; wasPlaying = false;
     codecSim.prepare (sr); lastCodec = 0;
     preEq.setSize (2, maxBlock); bandF = -1;
     dry.setSize (2, 1 << 17); dry.clear(); dryPos = 0;
@@ -333,7 +334,7 @@ void MasterMixProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 int MasterMixProcessor::totalLatency() const
 {
     return console.getLatencySamples() + eq.getLatencySamples() + comp.getLatencySamples() + multi.getLatencySamples()
-         + lim.getLatencySamples() + compLatency + satLatency;
+         + lim.getLatencySamples() + compLatency + satLatency + tpGuard.delay();
 }
 
 //==============================================================================
@@ -381,6 +382,13 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
     offlineNow.store (offline, std::memory_order_relaxed);
     syncLinksAudio();
     applyPowers();
+    {
+        // lecture qui démarre : les mesures repartent de zéro (comme un compteur de sonie de studio)
+        bool playing = wasPlaying;
+        if (auto* ph = getPlayHead()) if (auto pos = ph->getPosition()) playing = pos->getIsPlaying();
+        if (playing && ! wasPlaying && resetOnPlay.load (std::memory_order_relaxed)) resetMeters = true;
+        wasPlaying = playing;
+    }
     if (resetMeters.exchange (false)) { loudOut.reset(); loudIn.reset(); loudCodec.reset(); codecTp = -200.0f; truePeakMax = 0.0f; eIn = eOut = 0.0; }
 
     float* L = buffer.getWritePointer (0);
@@ -533,6 +541,18 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
         }
     }
     lim.processBlock (buffer, noMidi);
+    {
+        // garde de crête vraie puis dither : rien ne touche plus au signal après la mise au format
+        const bool limOn = pv ("lim_on") > 0.5f;
+        tpGuard.process (L, R, n, mm::dbToGain (pv ("lim_ceiling")), limOn && pv ("lim_tp") > 0.5f);
+        guardGr.store ((float) tpGuard.grHold, std::memory_order_relaxed);
+        const int dith = (int) pv ("lim_dither");
+        if (limOn && dith > 0 && ! (! offline && pv ("mon_delta") > 0.5f))
+        {
+            const int bits = dith == 1 ? 16 : 24; const bool shaped = lim.paramValue ("shaping") > 0.5f;
+            for (int i = 0; i < n; ++i) { L[i] = (float) outDither.process (L[i], 0, bits, shaped); R[i] = (float) outDither.process (R[i], 1, bits, shaped); }
+        }
+    }
     const float grCompAll = grOpto + muGr.load (std::memory_order_relaxed) + vcaGr.load (std::memory_order_relaxed);
     if (outputCheck)
     {
@@ -661,6 +681,27 @@ void MasterMixProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& m
                 R[i] = (float) (R[i] + (rR - R[i]) * refSm);
             }
         }
+    }
+
+    // écoute au niveau des plateformes : le master (ou la référence, déjà à niveau égal) est baissé comme le fera
+    // la normalisation de sonie ; jamais remonté
+    {
+        if ((normCount -= n) <= 0)
+        {
+            normCount = (int) (0.1 * sr);
+            uint32_t h[lmix::Loudness::kBins]; lmix::Loudness::snapshot (loudOut.hist, h);
+            double I = lmix::Loudness::integrated (h);
+            if (I < -70.0) I = loudOut.shortTerm;
+            const auto& tg = LmixProcessor::targets()[(size_t) jlimit (0, (int) LmixProcessor::targets().size() - 1, targetIdx.load())];
+            normDb = I > -70.0 ? (float) jlimit (-24.0, 0.0, (double) tg.lufs - I) : 0.0f;
+        }
+        const double nT = (! offline && normListen.load (std::memory_order_relaxed)) ? mm::dbToGain (normDb.load()) : 1.0;
+        if (nT != 1.0 || std::abs (normSm - 1.0) > 1e-6)
+        {
+            const double aN = mm::coefMs (200.0, sr);
+            for (int i = 0; i < n; ++i) { normSm += (nT - normSm) * aN; L[i] = (float) (L[i] * normSm); R[i] = (float) (R[i] * normSm); }
+        }
+        else normSm = 1.0;
     }
 
     const int listen = offline ? 0 : (int) pv ("mon_listen");
@@ -1169,6 +1210,7 @@ void MasterMixProcessor::loadFullTree (const ValueTree& t, bool keepListening)
         float cur[5]; for (int i = 0; i < 5; ++i) cur[i] = pv (ids[i]);
         apvts.replaceState (st);
         for (int i = keepListening ? 0 : 1; i < 5; ++i) setParam (ids[i], keepListening ? cur[i] : 0.0f);
+        if (! keepListening) normListen = false;
     }
     setOrderFromString (t.getProperty ("order").toString());
     currentPreset = (int) t.getProperty ("preset", 0);
@@ -1200,6 +1242,7 @@ void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
     t.setProperty ("uiSize", uiSizeIdx.load(), nullptr);
     t.setProperty ("glow", glowIdx.load(), nullptr);
     t.setProperty ("target", targetIdx.load(), nullptr);
+    t.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
     t.setProperty ("selected", selectedModule.load(), nullptr);
     StringArray mm;
     auto& params = getParameters();
@@ -1238,6 +1281,7 @@ void MasterMixProcessor::setStateInformation (const void* data, int size)
     destination = jlimit (0, mm::Delivery::kCount - 1, (int) t.getProperty ("destination", 0));
     glowIdx = jlimit (0, 3, (int) t.getProperty ("glow", 2));
     targetIdx = (int) t.getProperty ("target", 0);
+    resetOnPlay = (bool) t.getProperty ("resetOnPlay", true);
     selectedModule = jlimit (0, (int) numModules - 1, (int) t.getProperty ("selected", (int) mEq));
     albumName = t.getProperty ("album", albumName).toString();
     if (t.getProperty ("trackId").toString().isNotEmpty()) trackId = t.getProperty ("trackId").toString();
@@ -1662,7 +1706,7 @@ std::vector<MasterMixProcessor::QcItem> MasterMixProcessor::qualityCheck() const
     }
     add (U ("Durée contrôlée"), String ((int) std::round (r.seconds)) + " s", r.seconds >= 45.0 ? 0 : 1, U ("Contrôler le master sur le titre entier avant de livrer."));
     {
-        const bool mon = pv ("mon_match") > 0.5f || pv ("mon_delta") > 0.5f || pv ("mon_ref") > 0.5f || (int) pv ("mon_listen") > 0 || soloModule.load() >= 0 || soloBand.load() >= 0 || codecMode.load() > 0;
+        const bool mon = pv ("mon_match") > 0.5f || pv ("mon_delta") > 0.5f || pv ("mon_ref") > 0.5f || (int) pv ("mon_listen") > 0 || soloModule.load() >= 0 || soloBand.load() >= 0 || codecMode.load() > 0 || normListen.load();
         add (U ("Écoutes de contrôle"), mon ? U ("en service") : U ("coupées"), mon ? 1 : 0, U ("Ignorées en rendu hors temps réel ; à couper pour un rendu en temps réel."));
     }
     return q;

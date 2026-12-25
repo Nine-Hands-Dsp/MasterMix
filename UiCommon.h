@@ -32,8 +32,6 @@ namespace MmUi
         ColourGradient bg (top, r.getX(), r.getY(), bottom, r.getRight(), r.getBottom(), false);
         g.setGradientFill (bg);
         g.fillRoundedRectangle (r, 7.0f * s);
-        g.setColour (col::panelBorder);
-        g.drawRoundedRectangle (r.reduced (0.5f), 7.0f * s, 1.0f);
         g.setColour (Colours::white.withAlpha (0.04f));
         g.drawLine (r.getX() + 8 * s, r.getY() + 1.0f, r.getRight() - 8 * s, r.getY() + 1.0f, 1.0f);
     }
@@ -47,8 +45,7 @@ namespace MmUi
             g.setColour (accent.withAlpha (0.12f * glow)); g.fillRoundedRectangle (r.expanded (2.0f * s), 5.5f * s);
             g.setColour (col::segBg.interpolatedWith (accent, 0.16f)); g.fillRoundedRectangle (r, 4.0f * s);
         }
-        g.setColour (on ? accent : col::segBorder);
-        g.drawRoundedRectangle (r.reduced (0.5f), 4.0f * s, 1.0f);
+        if (on) { g.setColour (accent); g.drawRoundedRectangle (r.reduced (0.5f), 4.0f * s, 1.0f); }   // cadre seulement pour l'état actif
         g.setColour (on ? Colours::white : Colour (0xffc3cad3));
         g.setFont (f);
         g.drawFittedText (t, r.toNearestInt(), Justification::centred, 1, 0.75f);
