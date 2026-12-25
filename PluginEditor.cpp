@@ -685,7 +685,8 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
             MmMenu::addHeader (m, fonts, MmMenu::icoAnalyzer, col::accent, String::fromUTF8 ("Référence"), proc.hasReference() ? proc.referenceName() : String::fromUTF8 ("Aucune"));
             m.addItem (1, "Load Reference...");
             m.addItem (2, "Clear Reference", proc.hasReference());
-            m.showMenuAsync (menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r) { if (alive == nullptr) return; if (r == 1) loadReference(); else if (r == 2) proc.clearReference(); });
+            const Component::SafePointer<Component> alive (this);
+            m.showMenuAsync (menuAt(), [this, alive] (int r) { if (alive == nullptr) return; if (r == 1) loadReference(); else if (r == 2) proc.clearReference(); });
         };
     }
     // écoute d'un module seul (le module affiché) ou d'une bande d'EQ seule
@@ -717,7 +718,8 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
             m.addItem (1, String::fromUTF8 ("Codec Coupé"), true, proc.codecMode.load() == 0);
             m.addItem (2, String::fromUTF8 ("MP3 128 kb/s (coupure 16 kHz)"), true, proc.codecMode.load() == 1);
             m.addItem (3, String::fromUTF8 ("AAC 256 kb/s (coupure 19,5 kHz)"), true, proc.codecMode.load() == 2);
-            m.showMenuAsync (menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r)
+            const Component::SafePointer<Component> alive (this);
+            m.showMenuAsync (menuAt(), [this, alive] (int r)
             {
                 if (alive == nullptr) return;
                 if (r < 1) return;
