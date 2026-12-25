@@ -1306,12 +1306,13 @@ void MasterMixProcessor::getStateInformation (MemoryBlock& dest)
     t.setProperty ("reference", refPath, nullptr);
     t.setProperty ("infoTitle", info.title, nullptr); t.setProperty ("infoArtist", info.artist, nullptr);
     t.setProperty ("infoLabel", info.label, nullptr); t.setProperty ("infoEngineer", info.engineer, nullptr);
-    if (auto xml = t.createXml()) copyXmlToBinary (*xml, dest);
+    if (auto xml = t.createXml()) { ownSize.save (*xml); copyXmlToBinary (*xml, dest); }
 }
 
 void MasterMixProcessor::setStateInformation (const void* data, int size)
 {
     auto xml = getXmlFromBinary (data, size);
+    if (xml != nullptr) ownSize.load (*xml);
     if (xml == nullptr) return;
     auto t = ValueTree::fromXml (*xml);
     if (! t.hasType ("MASTERMIX")) return;
