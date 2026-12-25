@@ -605,9 +605,9 @@ RangedAudioParameter* MasterMixEditor::subParam (AudioProcessor& p, const String
     return nullptr;
 }
 
-MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
+MasterMixEditor::MasterMixEditor (MasterMixProcessor& p, bool fullScreenChild)
     : AudioProcessorEditor (p), proc (p), chain (*this), meters (*this),
-      inKnob (*this, "Gain", col::accent), ceilKnob (*this, "Plafond", col::limit)
+      inKnob (*this, "Gain", col::accent), ceilKnob (*this, "Plafond", col::limit), fsChild (fullScreenChild)
 {
     fonts.reg  = Typeface::createSystemTypefaceFor (BinaryData::PoppinsRegular_ttf, BinaryData::PoppinsRegular_ttfSize);
     fonts.med  = Typeface::createSystemTypefaceFor (BinaryData::PoppinsMedium_ttf, BinaryData::PoppinsMedium_ttfSize);
@@ -749,19 +749,101 @@ MasterMixEditor::MasterMixEditor (MasterMixProcessor& p)
     addChip ("24 bits", { 890, 506, 50, 15 }, col::limit, [this] { return (int) proc.pv ("lim_dither") == 2; },
              [this] { proc.setParam ("lim_dither", (int) proc.pv ("lim_dither") == 2 ? 0.0f : 2.0f); });
 
+    if (fsChild)
+    {
+        // plein écran : la taille est donnée par la fenêtre plein écran ; rien n'est lu ni écrit dans les tailles de fenêtre
+        setSize (kW, kH);
+    }
+    else
+    {
     setResizable (true, true);
     setResizeLimits (kW, kH, kMaxW, kMaxH);
     getConstrainer()->setFixedAspectRatio ((double) kW / kH);
     // taille de la fenêtre : celle choisie pour elle (le temps de la session), sinon la taille par défaut
     sizeKeeper.open (*this, nhsize::file ("MasterMix"), proc.ownSize, { { 60, scaleWidth (0) }, { 75, scaleWidth (1) }, { 100, scaleWidth (2) } },
                      kMaxW, [this] (int w) { setSize (w, roundToInt ((double) w * kH / kW)); }, NineHandsSize::SizeKeeper::byWidth);
+    }
     for (auto* prm : proc.getParameters()) lastVals.push_back (prm->getValue());
     powerGlow = proc.pv ("power") > 0.5f ? 1.0f : 0.0f;
     selectModule (proc.selectedModule.load());
     startTimerHz (30);
 }
 
-MasterMixEditor::~MasterMixEditor() { PopupMenu::dismissAllActiveMenus(); stopTimer(); hostLock.detach(); }
+MasterMixEditor::~MasterMixEditor() { fullScreen.reset(); PopupMenu::dismissAllActiveMenus(); stopTimer(); if (! fsChild) hostLock.detach(); }
+
+//------------------------------------------------------------------ plein écran
+// Fenêtre à part, sans bordure, qui couvre l'écran où se trouve MasterMix : une seconde interface y est affichée au plus
+// grand, centrée sur fond noir. La fenêtre du DAW, sa taille et la taille par défaut ne sont pas touchées.
+Rectangle<int> MasterMixEditor::fitCentred (Rectangle<int> area)
+{
+    const double sW = (double) area.getWidth() / kW, sH = (double) area.getHeight() / kH, s = jmin (sW, sH);
+    const int w = jmax (kW / 2, (int) std::floor (kW * s)), h = roundToInt ((double) w * kH / kW);
+    return Rectangle<int> (w, h).withCentre (area.getCentre());
+}
+
+struct MasterMixEditor::FullScreenWindow : public Component
+{
+    FullScreenWindow (MasterMixEditor& o) : owner (o), inner (o.proc, true)
+    {
+        setOpaque (true);
+        setWantsKeyboardFocus (true);
+        addAndMakeVisible (inner);
+        inner.onLeaveFullScreen = [this] { close(); };
+        const auto& d = *Desktop::getInstance().getDisplays().getDisplayForRect (owner.getScreenBounds());
+       #if JUCE_MAC
+        const auto area = d.userBounds.toNearestInt();        // sous la barre des menus
+       #else
+        const auto area = d.logicalBounds.toNearestInt();
+       #endif
+        addToDesktop (ComponentPeer::windowAppearsOnTaskbar);
+        setBounds (area);
+        setVisible (true);
+        toFront (true);
+    }
+    void paint (Graphics& g) override { g.fillAll (Colours::black); }
+    void resized() override { inner.setBounds (MasterMixEditor::fitCentred (getLocalBounds())); }
+    bool keyPressed (const KeyPress& k) override { if (k == KeyPress::escapeKey) { close(); return true; } return false; }
+    void mouseDoubleClick (const MouseEvent&) override { close(); }      // double-clic dans une marge noire
+    void userTriedToCloseWindow() override { close(); }
+    void close()
+    {
+        Component::SafePointer<MasterMixEditor> o (&owner);
+        MessageManager::callAsync ([o] { if (o != nullptr) o->leaveFullScreen(); });
+    }
+    MasterMixEditor& owner;
+    MasterMixEditor inner;
+};
+
+// pendant le plein écran, la fenêtre du DAW est voilée ; un clic dessus ramène l'interface ici
+void MasterMixEditor::paintOverChildren (Graphics& g)
+{
+    if (fullScreen == nullptr) return;
+    g.fillAll (Colours::black.withAlpha (0.82f));
+    g.setColour (Colours::white.withAlpha (0.9f)); g.setFont (font (2, 13.0f * sc()));
+    g.drawText (String::fromUTF8 ("MASTERMIX EST EN PLEIN ÉCRAN"), getLocalBounds().translated (0, roundToInt (-10 * sc())), Justification::centred, false);
+    g.setColour (col::dim); g.setFont (font (0, 9.0f * sc()));
+    g.drawText (String::fromUTF8 ("Échap dans le plein écran, ou un clic ici, pour revenir"), getLocalBounds().translated (0, roundToInt (12 * sc())), Justification::centred, false);
+}
+
+void MasterMixEditor::enterFullScreen()
+{
+    if (fsChild || fullScreen != nullptr) return;
+    PopupMenu::dismissAllActiveMenus();
+    valueBox.reset();
+    fullScreen = std::make_unique<FullScreenWindow> (*this);
+    repaint();
+}
+
+void MasterMixEditor::leaveFullScreen()
+{
+    if (fsChild) { if (onLeaveFullScreen) onLeaveFullScreen(); return; }
+    if (fullScreen == nullptr) return;
+    PopupMenu::dismissAllActiveMenus();
+    fullScreen.reset();
+    selectModule (proc.selectedModule.load());
+    lastPeer = nullptr;
+    repaint();
+}
 
 Font MasterMixEditor::font (int w, float h) const
 {
@@ -911,6 +993,7 @@ void MasterMixEditor::mouseMove (const MouseEvent&) {}
 
 void MasterMixEditor::mouseDown (const MouseEvent& e)
 {
+    if (fullScreen != nullptr) { leaveFullScreen(); return; }
     const auto p = e.position;
     if (powerRect().contains (p)) { if (e.mods.isPopupMenu()) showParamMidiMenu (mp ("power"), "Power"); else toggleParam ("power"); return; }
     if (pill().contains (p) && ! e.mods.isPopupMenu())
@@ -1119,7 +1202,8 @@ void MasterMixEditor::showMainMenu()
     }
     m.addSeparator();
     m.addSubMenu ("MIDI", midi);
-    m.addSubMenu ("Plugin Size", sizeKeeper.menu());
+    if (fsChild) m.addItem (95, "Exit Full Screen");
+    else { m.addSubMenu ("Plugin Size", sizeKeeper.menu()); m.addItem (95, "Full Screen"); }
     m.addSubMenu ("Glow Intensity", gl);
     m.showMenuAsync (menuAt(), [this, alive = Component::SafePointer<Component> (this)] (int r)
     {
@@ -1136,7 +1220,8 @@ void MasterMixEditor::showMainMenu()
         else if (r >= 400 && r < 400 + (int) proc.history.size()) { proc.restoreHistory (r - 400); showStatus (String::fromUTF8 ("RETOUR À UN ÉTAT ANTÉRIEUR")); }
         else if (r == 161) proc.learnParam = -1;
         else if (r == 162) for (auto& x : proc.ccMap) x = -1;
-        else if (sizeKeeper.handle (r)) {}
+        else if (r == 95) { if (fsChild) leaveFullScreen(); else enterFullScreen(); return; }
+        else if (! fsChild && sizeKeeper.handle (r)) {}
         else if (r >= 180 && r < 184) proc.glowIdx = r - 180;
         repaint();
     });
@@ -1160,6 +1245,7 @@ void MasterMixEditor::useSoftwareRenderer()
 
 void MasterMixEditor::trackHostWindow()
 {
+    if (fsChild) return;
     hostLock.setLimits (kW, kH, kMaxW, kMaxH);
     hostLock.track (*this);
 }
@@ -1178,7 +1264,8 @@ void MasterMixEditor::timerCallback()
 {
     const double t = nowS();
     if ((void*) getPeer() != lastPeer || t - lastRendererCheck > 1.0) { useSoftwareRenderer(); trackHostWindow(); }
-    sizeKeeper.tick();
+    if (! fsChild) sizeKeeper.tick();
+    if (fullScreen != nullptr) return;       // l'interface plein écran lit seule les mesures : celle-ci attend
     if (pendingSince > 0.0 && t - pendingSince > 1.5 && isShowing()) { lastPeer = nullptr; useSoftwareRenderer(); repaint(); pendingSince = 0.0; }
 
     // historique, goniomètre, niveaux

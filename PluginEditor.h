@@ -160,8 +160,16 @@ namespace MmUi
 class MasterMixEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer
 {
 public:
-    explicit MasterMixEditor (MasterMixProcessor&);
+    // fullScreenChild : interface affichée dans la fenêtre plein écran (elle ne touche ni à la taille de la fenêtre du DAW ni à la taille par défaut)
+    explicit MasterMixEditor (MasterMixProcessor&, bool fullScreenChild = false);
     ~MasterMixEditor() override;
+    // plein écran : l'interface au plus grand, centrée sur fond noir, dans une fenêtre à part ; Échap pour en sortir
+    void paintOverChildren (juce::Graphics&) override;
+    void enterFullScreen();
+    void leaveFullScreen();
+    bool isFullScreenChild() const { return fsChild; }
+    static juce::Rectangle<int> fitCentred (juce::Rectangle<int> area);
+    std::function<void()> onLeaveFullScreen;
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -235,6 +243,8 @@ private:
     std::unique_ptr<juce::Drawable> logo;
     NineHandsSize::HostLock hostLock;
     NineHandsSize::SizeKeeper sizeKeeper;
+    const bool fsChild;
+    struct FullScreenWindow; std::unique_ptr<FullScreenWindow> fullScreen;
     int lastPresetSerial = 0;
     void* lastPeer = nullptr;
     double lastRendererCheck = 0, lastPaint = 0, pendingSince = 0;

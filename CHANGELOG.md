@@ -1,5 +1,10 @@
 # MasterMix - historique des modifications
 
+## 1.9.2 (25 déc. 2026)
+
+- Plein écran : clic droit > Full Screen affiche MasterMix au plus grand, centré sur fond noir, sur l'écran où se trouve sa fenêtre. Échap, clic droit > Exit Full Screen, double-clic dans une marge noire ou clic dans la fenêtre du DAW pour revenir.
+- La fenêtre du DAW, sa taille et la taille par défaut ne changent pas pendant ni après le plein écran.
+
 ## 1.9.1 (25 déc. 2026)
 - Une taille de fenêtre changée à la main (menu Plugin Size ou coin tiré à la souris) vaut tant que la session est ouverte, même si la fenêtre est fermée puis rouverte. Elle n'est plus enregistrée : à la réouverture du projet, la fenêtre est à la taille par défaut.
 

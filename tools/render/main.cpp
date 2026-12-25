@@ -854,6 +854,27 @@ int main (int argc, char** argv)
         std::printf ("saisie au clavier « -0,3 » sur le plafond : %.2f dB (attendu -0.30), boite fermee %d\n", p.pv ("lim_ceiling"), ed->valueBox == nullptr ? 1 : 0);
         p.setParam ("lim_ceiling", -1.0f);
     }
+    // plein écran : l'interface au plus grand, centrée, sans toucher à la taille de la fenêtre du DAW
+    {
+        for (auto sz : { juce::Rectangle<int> (0, 0, 1920, 1080), juce::Rectangle<int> (0, 0, 2560, 1440), juce::Rectangle<int> (0, 0, 1920, 1200), juce::Rectangle<int> (1920, 0, 3440, 1440), juce::Rectangle<int> (0, 0, 1280, 1024) })
+        {
+            const auto r = MasterMixEditor::fitCentred (sz);
+            std::printf ("plein ecran %d x %d en (%d, %d) : interface %d x %d en (%d, %d), marges %d / %d et %d / %d\n", sz.getWidth(), sz.getHeight(), sz.getX(), sz.getY(), r.getWidth(), r.getHeight(), r.getX(), r.getY(),
+                         r.getX() - sz.getX(), sz.getRight() - r.getRight(), r.getY() - sz.getY(), sz.getBottom() - r.getBottom());
+        }
+        const int ownBefore = p.ownSize.size();
+        std::unique_ptr<MasterMixEditor> host (dynamic_cast<MasterMixEditor*> (p.createEditor()));
+        const int hw = host->getWidth(), hh = host->getHeight();
+        {
+            MasterMixEditor fs (p, true);
+            fs.setBounds (MasterMixEditor::fitCentred ({ 0, 0, 1920, 1200 }));
+            for (int k = 0; k < 6; ++k) fs.timerCallback();
+            juce::Image img (juce::Image::RGB, 1920, 1200, true);
+            { juce::Graphics g (img); g.fillAll (juce::Colours::black); g.drawImageAt (fs.createComponentSnapshot (fs.getLocalBounds(), true, 1.0f), fs.getX(), fs.getY()); }
+            File fl (outDir + "/plein_ecran.png"); fl.deleteFile(); FileOutputStream os (fl); PNGImageFormat().writeImageToStream (img, os);
+        }
+        std::printf ("fenetre du DAW avant / apres le plein ecran : %d x %d / %d x %d ; taille propre a l'instance %d / %d\n", hw, hh, host->getWidth(), host->getHeight(), ownBefore, p.ownSize.size());
+    }
     std::printf ("ok\n");
     return 0;
 }

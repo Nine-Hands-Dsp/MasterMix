@@ -271,10 +271,11 @@ f.append(P("8. MIDI et automation", "h1"))
 f += bullets(["Sont automatisables : Power, les interrupteurs des modules, l'entrée, la console (modèle, drive, sortie, mix), la tonalité et l'air, la compression (opto, Vari-Mu, VCA, transformateur), la stéréo, la bande, le limiteur (gain, plafond, style, transitoires, true peak, dither) et les fonctions d'écoute. Les bandes de l'EQ et les réglages fins des moteurs se règlent à la souris et sont enregistrés avec le projet.",
               "<b>MIDI Learn</b> : clic droit sur un potard, un bouton ou une tuile &gt; <b>MIDI Learn</b>, puis bougez la commande MIDI. <b>Clear MIDI</b> retire l'assignation ; clic droit sur le fond &gt; MIDI &gt; <b>Clear all MIDI</b> les retire toutes. Aucun CC n'est assigné par défaut."])
 f.append(P("9. Fenêtre, ligne d'état et presets", "h1"))
-f += bullets(["La fenêtre s'ouvre à la taille par défaut (<b>60 %</b>) et ne peut pas être réduite en dessous. Clic droit sur le fond &gt; <b>Plugin size</b> : 60 %, 75 % ou 100 % ; le coin en bas à droite agrandit jusqu'à 150 %. <b>Glow intensity</b> : 25 à 100 %.",
+f += bullets(["<b>Plein écran</b> : clic droit sur le fond &gt; <b>Full Screen</b> affiche MasterMix au plus grand, centré sur fond noir, sur l'écran où se trouve sa fenêtre. Pour revenir : Échap, clic droit &gt; Exit Full Screen, double-clic dans une marge noire, ou un clic dans la fenêtre du DAW (voilée pendant ce temps). La taille de la fenêtre et la taille par défaut ne changent pas.",
+              "La fenêtre s'ouvre à la taille par défaut (<b>60 %</b>) et ne peut pas être réduite en dessous. Clic droit sur le fond &gt; <b>Plugin size</b> : 60 %, 75 % ou 100 % ; le coin en bas à droite agrandit jusqu'à 150 %. <b>Glow intensity</b> : 25 à 100 %.",
               "La barre de presets et la <b>ligne d'état</b> partagent la même pastille : pendant un réglage, la valeur s'y affiche, puis la barre de presets revient 2,5 s après. Chaque potard affiche aussi sa valeur dans une pastille au bout de son anneau lumineux : elle apparaît dès qu'on clique sur le potard ou qu'il tourne (souris, molette, automation, MIDI), puis s'efface en fondu 2,5 s après.",
               "Presets : <b>Neutre</b> remet tout à zéro ; <b>Save preset...</b> et <b>Load preset...</b> enregistrent et rechargent tous les réglages (fichiers .mmxpreset, dossier Documents/Nine Hands DSP/MasterMix Presets) ; les flèches parcourent vos presets. MasterMix n'a pas de presets de genre : l'assistant part de votre mix.",
-              "Clic droit sur le fond : Presets, Linear phase quality, Reference, Reset Loudness Meters, MIDI, Plugin size, Glow intensity."])
+              "Clic droit sur le fond : Presets, Linear phase quality, Reference, Reset Loudness Meters, MIDI, Plugin size, Full Screen, Glow intensity."])
 
 # ---------- 10. Conseils ----------
 f.append(P("10. Conseils d'utilisation", "h1"))
@@ -295,7 +296,7 @@ f.append(KeepTogether([P("11. Caractéristiques techniques", "h1"), table([
     ["Mesures", "Sonie momentanée, court terme, intégrée, LRA, true peak, PLR ; goniomètre, corrélation, Side / Mid"],
     ["Sortie", "Plafond true peak garanti, dither TPDF 16 / 24 bits avec mise en forme du bruit"],
     ["MIDI", "MIDI Learn, aucun CC par défaut"],
-    ["Fenêtre", "60 / 75 / 100 %, jusqu'à 150 %, jamais sous 60 % ; anti-gel v2 sous Windows"]],
+    ["Fenêtre", "60 / 75 / 100 %, jusqu'à 150 %, jamais sous 60 %, plein écran ; anti-gel v2 sous Windows"]],
     [30 * mm, W - 30 * mm], header=False)]))
 
 def deco(c, doc):
